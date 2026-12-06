@@ -1,0 +1,173 @@
+//! Multi-process integration tests:
+//! 1. Client and RAMFS operate as separate OS processes over Unix domain socket.
+//! 2. Client and RAMFS operate as separate OS processes over TCP loopback.
+//! 3. Same client API used in both scenarios.
+//! 4. Service termination during an outstanding operation: client unblocks within
+//!    a bounded timeout and reports `outcome_unknown` or failure rather than hanging.
+const std = @import("std");
+const dsos = @import("dsos");
+const transport = dsos.transport;
+const ufsi_client = dsos.ufsi_client;
+const wire = dsos.wire;
+const build_options = @import("build_options");
+
+const SpawnedServer = struct {
+    child: std.process.Child,
+    uri: []const u8,
+
+    pub fn stop(s: *SpawnedServer, io: std.Io) void {
+        s.child.kill(io);
+    }
+};
+
+fn spawnServer(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    listen_arg: []const u8,
+    extra_args: []const []const u8,
+) !SpawnedServer {
+    const server_bin = build_options.server_exe_path;
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, server_bin);
+    try argv.append(gpa, "--listen");
+    try argv.append(gpa, listen_arg);
+    for (extra_args) |a| try argv.append(gpa, a);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    errdefer child.kill(io);
+
+    // Read the "READY <bound-uri>" line from child stdout.
+    var stdout_buf: [256]u8 = undefined;
+    var r = child.stdout.?.reader(io, &stdout_buf);
+    const line = try r.interface.takeDelimiterExclusive('\n');
+
+    if (!std.mem.startsWith(u8, line, "READY ")) {
+        return error.ServerFailedToStart;
+    }
+    const uri = try gpa.dupe(u8, line["READY ".len..]);
+
+    return .{ .child = child, .uri = uri };
+}
+
+fn runScenario(gpa: std.mem.Allocator, io: std.Io, uri: []const u8) !void {
+    const ep = try transport.Endpoint.parse(uri, 1);
+    var client = try ufsi_client.Client.connect(gpa, io, ep, .{});
+    defer client.closeClient();
+
+    const file_path = "/integration.txt";
+    const payload = "Integration test payload over DSOS protocol substrate.";
+
+    // Stat missing
+    const st0 = try client.stat(file_path, .none);
+    try std.testing.expect(!st0.exists);
+
+    // Open & write
+    const h = try client.open(file_path, .read_write, .{ .create = true }, .none);
+    const written = try client.writeChunk(h, 0, payload, .none);
+    try std.testing.expectEqual(@as(u32, @intCast(payload.len)), written);
+
+    // Read back in chunks
+    var chunk: [16]u8 = undefined;
+    var offset: u64 = 0;
+    var total_read: usize = 0;
+    while (true) {
+        const res = try client.readChunk(h, offset, &chunk, .none);
+        if (res.len == 0) break;
+        total_read += res.len;
+        offset += res.len;
+        if (res.eof) break;
+    }
+    try std.testing.expectEqual(payload.len, total_read);
+
+    // Whole-file read helper
+    const whole = try client.readFile(gpa, file_path, 1024, .none);
+    defer gpa.free(whole);
+    try std.testing.expectEqualStrings(payload, whole);
+
+    // Close
+    try client.closeHandle(h, .none);
+
+    // Stat again
+    const st1 = try client.stat(file_path, .none);
+    try std.testing.expect(st1.exists);
+    try std.testing.expectEqual(@as(u64, @intCast(payload.len)), st1.size);
+}
+
+test "integration: separate-process RAMFS over Unix domain socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand: u64 = 0;
+    io.random(std.mem.asBytes(&rand));
+    var path_buf: [128]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/dsos-integ-{x}.sock#1", .{rand});
+
+    var uri_buf: [160]u8 = undefined;
+    const listen_arg = try std.fmt.bufPrint(&uri_buf, "unix:{s}", .{sock_path});
+
+    var server = try spawnServer(gpa, io, listen_arg, &.{});
+    defer {
+        server.stop(io);
+        gpa.free(server.uri);
+    }
+
+    try runScenario(gpa, io, server.uri);
+}
+
+test "integration: separate-process RAMFS over TCP loopback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Port 0 lets the OS assign an ephemeral port, printed back on READY line.
+    var server = try spawnServer(gpa, io, "tcp:127.0.0.1:0#1", &.{});
+    defer {
+        server.stop(io);
+        gpa.free(server.uri);
+    }
+
+    try runScenario(gpa, io, server.uri);
+}
+
+test "integration: service termination during outstanding operation does not hang" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Start server with injected delay so the operation stays in-flight.
+    var server = try spawnServer(gpa, io, "tcp:127.0.0.1:0#1", &.{ "--inject-delay-ms", "5000" });
+    defer {
+        server.stop(io);
+        gpa.free(server.uri);
+    }
+
+    const ep = try transport.Endpoint.parse(server.uri, 1);
+    var client = try ufsi_client.Client.connect(gpa, io, ep, .{});
+    defer client.closeClient();
+
+    // Submit an operation
+    const op_id = try client.statAsync("/will-be-interrupted.txt");
+
+    // Give it a few ms to be received and accepted by the server
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+
+    // Kill the server process mid-flight
+    server.stop(io);
+
+    // Wait with a bounded timeout (2s); must unblock and NOT hang.
+    const timeout = std.Io.Timeout{ .duration = .{ .raw = std.Io.Duration.fromSeconds(2), .clock = .awake } };
+    const outcome = client.conn.wait(op_id, timeout) catch |err| {
+        // Any explicit error (e.g. Canceled or Disconnected) is acceptable;
+        // hanging forever would have failed with a harness timeout.
+        try std.testing.expect(err != error.Timeout);
+        return;
+    };
+
+    // The operation was accepted before kill, so on disconnect its local
+    // outcome becomes outcome_unknown.
+    try std.testing.expectEqual(dsos.client_rt.Outcome.outcome_unknown, outcome);
+}
