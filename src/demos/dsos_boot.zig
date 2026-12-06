@@ -63,6 +63,15 @@ pub fn main(init: std.process.Init) !void {
     try kern.seedConfig("tsweb.title", "DSOS TypeScript Shell Web");
     try kern.seedConfig("app_beta.secret", "kernel-protected-secret");
 
+    // Pre-defined declarative service units (start via `svc start webapp` or `svc enable webapp`)
+    try kern.seedConfig("svc.webapp.module", "/http-server.wasm");
+    try kern.seedConfig("svc.webapp.kind", "daemon");
+    try kern.seedConfig("svc.webapp.restart", "on-failure");
+    try kern.seedConfig("svc.webapp.grants", "ufsi,uci:webapp.:ro,uni:tcp:127.0.0.1:8080");
+    try kern.seedConfig("svc.webapp.enabled", "false");
+
+    _ = try kern.startEnabledUnits();
+
     // Launch dsh.wasm as a supervised (non-restarting, unlimited-fuel) interactive shell service
     const dsh_sid = try kern.spawnService(.{
         .kind = .daemon,

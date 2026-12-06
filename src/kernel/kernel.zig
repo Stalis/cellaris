@@ -151,6 +151,7 @@ pub const ServiceRecord = struct {
     peak_mem_bytes: usize = 0,
 
     stop_requested: std.atomic.Value(bool) = .init(false),
+    restart_requested: std.atomic.Value(bool) = .init(false),
     bound_port: std.atomic.Value(u16) = .init(0),
     runtime: ?*ServiceRuntime = null,
 
@@ -463,6 +464,20 @@ pub const UpiSession = struct {
                 };
                 self.completeOpLocked(slot, bytes);
             },
+            .restart => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                self.kernel.restartService(r.id) catch |err| {
+                    self.failOpLocked(slot, switch (err) {
+                        error.NotFound => .not_found,
+                        error.PermissionDenied => .permission_denied,
+                    });
+                    return op_id;
+                };
+                self.completeOpLocked(slot, &.{});
+            },
         }
         return op_id;
     }
@@ -551,7 +566,10 @@ pub const Kernel = struct {
         if (self.shutting_down.swap(true, .acq_rel)) return;
         self.mutex.lock();
         for (self.services.items) |rec| {
-            if (rec.kind != .kernel) rec.stop_requested.store(true, .release);
+            if (rec.kind != .kernel) {
+                rec.restart_requested.store(false, .release);
+                rec.stop_requested.store(true, .release);
+            }
         }
         self.mutex.unlock();
 
@@ -732,7 +750,155 @@ pub const Kernel = struct {
         defer self.mutex.unlock();
         const rec = self.findServiceLocked(id) orelse return error.NotFound;
         if (rec.kind == .kernel) return error.PermissionDenied;
+        rec.restart_requested.store(false, .release);
         rec.stop_requested.store(true, .release);
+    }
+
+    /// Restarts an existing managed service (running or exited/failed/killed)
+    /// reusing its service ID, module path, and granted capabilities.
+    pub fn restartService(self: *Kernel, id: upi.ServiceId) error{ NotFound, PermissionDenied }!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const rec = self.findServiceLocked(id) orelse return error.NotFound;
+        if (rec.kind == .kernel) return error.PermissionDenied;
+        if (rec.runtime != null or !rec.state.isTerminal()) {
+            rec.restart_requested.store(true, .release);
+            rec.stop_requested.store(true, .release);
+        } else {
+            rec.stop_requested.store(false, .release);
+            rec.restart_requested.store(false, .release);
+            rec.exit_code = 0;
+            rec.restarts += 1;
+            rec.state = .starting;
+            rec.logLine("[kernel] service restarted via UPI.RESTART");
+        }
+    }
+
+    /// Starts all declarative service units stored in UCI (`svc.<name>.enabled == "true"`).
+    /// Supported keys per unit `<name>`:
+    ///   * `svc.<name>.module`  (required, e.g. `/http-server.wasm`)
+    ///   * `svc.<name>.kind`    (`daemon` | `oneshot`, default `daemon`)
+    ///   * `svc.<name>.restart` (`never` | `on-failure` | `always`, default `on-failure`)
+    ///   * `svc.<name>.grants`  (comma/space-separated grant specs, e.g. `ufsi,uci:webapp.:ro`)
+    ///   * `svc.<name>.enabled` (`true` | `false`)
+    pub fn startEnabledUnits(self: *Kernel) !u32 {
+        // Snapshot enabled unit names under kv lock so we don't hold kv lock while spawning.
+        var names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (names.items) |n| self.gpa.free(n);
+            names.deinit(self.gpa);
+        }
+
+        self.kv.rwlock.lockShared();
+        {
+            var it = self.kv.entries.iterator();
+            while (it.next()) |kv| {
+                const k = kv.key_ptr.*;
+                const v = kv.value_ptr.*;
+                if (!std.mem.startsWith(u8, k, "svc.")) continue;
+                if (!std.mem.endsWith(u8, k, ".enabled")) continue;
+                if (!std.mem.eql(u8, v, "true")) continue;
+                const inner = k["svc.".len .. k.len - ".enabled".len];
+                if (inner.len == 0 or std.mem.indexOfScalar(u8, inner, '.') != null) continue;
+                try names.append(self.gpa, try self.gpa.dupe(u8, inner));
+            }
+        }
+        self.kv.rwlock.unlockShared();
+
+        var started: u32 = 0;
+        for (names.items) |unit_name| {
+            var kbuf: [128]u8 = undefined;
+            var mod_buf: [upi.max_module_len]u8 = undefined;
+            var kind_buf: [32]u8 = undefined;
+            var restart_buf: [32]u8 = undefined;
+            var grants_str_buf: [512]u8 = undefined;
+
+            const mod_key = std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{unit_name}) catch continue;
+            const mod_path = self.copyKvDirect(mod_key, &mod_buf) orelse continue;
+
+            const kind_key = std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{unit_name}) catch continue;
+            const kind_str = self.copyKvDirect(kind_key, &kind_buf) orelse "daemon";
+            const kind: upi.ServiceKind = if (std.mem.eql(u8, kind_str, "oneshot")) .oneshot else .daemon;
+
+            const rst_key = std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{unit_name}) catch continue;
+            const rst_str = self.copyKvDirect(rst_key, &restart_buf) orelse (if (kind == .daemon) "on-failure" else "never");
+            const restart_policy: upi.RestartPolicy = if (std.mem.eql(u8, rst_str, "always"))
+                .always
+            else if (std.mem.eql(u8, rst_str, "never"))
+                .never
+            else
+                .on_failure;
+
+            const g_key = std.fmt.bufPrint(&kbuf, "svc.{s}.grants", .{unit_name}) catch continue;
+            const g_str = self.copyKvDirect(g_key, &grants_str_buf) orelse "";
+
+            var grants_arr: [upi.max_grants]upi.CapGrant = undefined;
+            var g_count: usize = 0;
+            var tok_it = std.mem.tokenizeAny(u8, g_str, ", \t");
+            while (tok_it.next()) |spec| {
+                if (g_count >= upi.max_grants) break;
+                if (parseUnitGrantSpec(spec)) |gr| {
+                    grants_arr[g_count] = gr;
+                    g_count += 1;
+                }
+            }
+
+            _ = self.spawnService(.{
+                .kind = kind,
+                .restart_policy = restart_policy,
+                .fuel = 0,
+                .name = unit_name,
+                .module_path = mod_path,
+                .grants = grants_arr[0..g_count],
+            }) catch continue;
+            started += 1;
+        }
+        return started;
+    }
+
+    fn copyKvDirect(self: *Kernel, key: []const u8, out: []u8) ?[]const u8 {
+        self.kv.rwlock.lockShared();
+        defer self.kv.rwlock.unlockShared();
+        const val = self.kv.entries.get(key) orelse return null;
+        if (val.len > out.len) return null;
+        @memcpy(out[0..val.len], val);
+        return out[0..val.len];
+    }
+
+    fn parseRightsTag(tag: []const u8) auth.Rights {
+        if (std.mem.eql(u8, tag, "ro")) return auth.Rights.read_only;
+        if (std.mem.eql(u8, tag, "all")) return auth.Rights.all;
+        return auth.Rights.read_write;
+    }
+
+    fn parseUnitGrantSpec(spec: []const u8) ?upi.CapGrant {
+        if (std.mem.eql(u8, spec, "ufsi")) return .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" };
+        if (std.mem.startsWith(u8, spec, "ufsi:")) {
+            const rest = spec["ufsi:".len..];
+            if (std.mem.eql(u8, rest, "ro") or std.mem.eql(u8, rest, "rw") or std.mem.eql(u8, rest, "all")) {
+                return .{ .interface = .ufsi, .rights = parseRightsTag(rest), .scope = "*" };
+            }
+            if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+                return .{ .interface = .ufsi, .scope = rest[0..colon], .rights = parseRightsTag(rest[colon + 1 ..]) };
+            }
+            return .{ .interface = .ufsi, .scope = rest, .rights = auth.Rights.read_write };
+        }
+        if (std.mem.eql(u8, spec, "upi")) return .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" };
+        if (std.mem.startsWith(u8, spec, "upi:")) {
+            return .{ .interface = .upi, .rights = parseRightsTag(spec["upi:".len..]), .scope = "*" };
+        }
+        if (std.mem.eql(u8, spec, "uconi")) return .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" };
+        if (std.mem.startsWith(u8, spec, "uci:")) {
+            const rest = spec["uci:".len..];
+            if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+                return .{ .interface = .uci, .scope = rest[0..colon], .rights = parseRightsTag(rest[colon + 1 ..]) };
+            }
+            return .{ .interface = .uci, .scope = rest, .rights = auth.Rights.read_write };
+        }
+        if (std.mem.startsWith(u8, spec, "uni:")) {
+            return .{ .interface = .uni, .scope = spec["uni:".len..], .rights = auth.Rights.read_write };
+        }
+        return null;
     }
 
     pub fn hasActiveUserServices(self: *Kernel) bool {
@@ -850,9 +1016,12 @@ pub const Kernel = struct {
                 .id = rec.id,
                 .kind = rec.kind,
                 .state = rec.state,
+                .restart_policy = rec.restart_policy,
                 .exit_code = rec.exit_code,
                 .goroutines = rec.goroutines,
+                .restarts = rec.restarts,
                 .instructions = rec.instructions,
+                .peak_mem_bytes = rec.peak_mem_bytes,
                 .name = rec.name,
                 .module_path = rec.module_path,
             });
@@ -869,9 +1038,12 @@ pub const Kernel = struct {
             .id = rec.id,
             .kind = rec.kind,
             .state = rec.state,
+            .restart_policy = rec.restart_policy,
             .exit_code = rec.exit_code,
             .goroutines = rec.goroutines,
+            .restarts = rec.restarts,
             .instructions = rec.instructions,
+            .peak_mem_bytes = rec.peak_mem_bytes,
             .name = rec.name,
             .module_path = rec.module_path,
         });
@@ -938,13 +1110,32 @@ pub const Kernel = struct {
 
     fn stepSingleService(self: *Kernel, rec: *ServiceRecord) bool {
         if (rec.stop_requested.load(.acquire)) {
+            const want_restart = rec.restart_requested.swap(false, .acq_rel);
             if (rec.runtime) |rt| {
                 const instr = if (rt.has_inst) rt.inst.instructions_executed else rec.instructions;
                 const goro = if (rt.sched) |s| s.goroutines_spawned else rec.goroutines;
                 rec.peak_mem_bytes = @max(rec.peak_mem_bytes, rt.quota.peak());
                 rt.deinit(self);
                 rec.runtime = null;
-                self.finishService(rec, .killed, -15, instr, goro);
+                if (want_restart) {
+                    rec.stop_requested.store(false, .release);
+                    rec.logLine("[kernel] service restarted via UPI.RESTART");
+                    self.mutex.lock();
+                    rec.restarts += 1;
+                    rec.instructions = instr;
+                    rec.goroutines = goro;
+                    rec.state = .starting;
+                    self.mutex.unlock();
+                } else {
+                    self.finishService(rec, .killed, -15, instr, goro);
+                }
+            } else if (want_restart) {
+                rec.stop_requested.store(false, .release);
+                rec.logLine("[kernel] service restarted via UPI.RESTART");
+                self.mutex.lock();
+                rec.restarts += 1;
+                rec.state = .starting;
+                self.mutex.unlock();
             } else if (!rec.state.isTerminal()) {
                 self.finishService(rec, .killed, -15, rec.instructions, rec.goroutines);
             }
@@ -958,6 +1149,7 @@ pub const Kernel = struct {
                 .ok => |rt| {
                     rec.runtime = rt;
                     self.mutex.lock();
+                    rec.peak_mem_bytes = @max(rec.peak_mem_bytes, rt.quota.peak());
                     rec.state = .running;
                     self.mutex.unlock();
                     return true;
@@ -978,6 +1170,7 @@ pub const Kernel = struct {
         self.mutex.lock();
         rec.instructions = rt.inst.instructions_executed;
         rec.goroutines = sched.goroutines_spawned;
+        rec.peak_mem_bytes = @max(rec.peak_mem_bytes, rt.quota.peak());
         self.mutex.unlock();
 
         const outcome = step_res catch |err| {

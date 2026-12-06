@@ -188,8 +188,10 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
 
     const script =
         \\help
+        \\svc help
         \\caps
-        \\ps
+        \\svc list
+        \\svc status dsh
         \\ls
         \\ls /ufsi
         \\touch /empty.txt
@@ -204,9 +206,18 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         \\cfg set demo.mode sandbox
         \\cfg get demo.mode
         \\cfg list demo.
-        \\run /ufsi-app.wasm --as fsjob --grant ufsi
-        \\run /uci-app.wasm --as app_alpha --grant uci:app_alpha.:rw
-        \\run /uti-app.wasm --as gojob
+        \\svc run /ufsi-app.wasm --as fsjob --grant ufsi
+        \\svc run /uci-app.wasm --as app_alpha --grant uci:app_alpha.:rw
+        \\svc run /uti-app.wasm --as gojob
+        \\svc status gojob
+        \\svc restart gojob
+        \\svc status gojob
+        \\svc define mygo /uti-app.wasm --oneshot --restart never
+        \\svc enable mygo
+        \\svc units
+        \\svc start mygo
+        \\svc disable mygo
+        \\svc undefine mygo
         \\ps
         \\exit
         \\
@@ -263,6 +274,10 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
     try std.testing.expect(std.mem.indexOf(u8, out, "Wasm guest completed successfully!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "UCI Wasm guest completed successfully!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "UTI goroutine Wasm guest completed successfully!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "restarts=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "defined unit 'mygo'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "unit 'mygo' enabled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "undefined unit 'mygo'") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "fsjob") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "bye.") != null);
 
@@ -486,4 +501,32 @@ test "kernel heap: coalescing, arbitrary alignment, resize, and full reclamation
     const big = try alloc.alloc(u8, 200 * 1024);
     alloc.free(big);
     try std.testing.expectEqual(@as(usize, 0), kh.usedBytes());
+}
+
+test "kernel service manager: startEnabledUnits auto-spawns enabled UCI units" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
+    defer kern.deinit();
+
+    const uti_bytes = try readFile(gpa, io, build_options.uti_app_wasm_path);
+    defer gpa.free(uti_bytes);
+    try kern.installModule("/uti-app.wasm", uti_bytes);
+
+    try kern.seedConfig("svc.bootjob.module", "/uti-app.wasm");
+    try kern.seedConfig("svc.bootjob.kind", "oneshot");
+    try kern.seedConfig("svc.bootjob.restart", "never");
+    try kern.seedConfig("svc.bootjob.enabled", "true");
+
+    try kern.seedConfig("svc.offjob.module", "/uti-app.wasm");
+    try kern.seedConfig("svc.offjob.enabled", "false");
+
+    const started = try kern.startEnabledUnits();
+    try std.testing.expectEqual(@as(u32, 1), started);
+
+    // Service ID 6 is the auto-started `bootjob` (IDs 1..5 are kernel built-ins)
+    const res = try kern.waitService(6);
+    try std.testing.expectEqual(upi.ServiceState.exited, res.state);
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
 }

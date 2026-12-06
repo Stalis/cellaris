@@ -89,14 +89,12 @@ fn execCommand(line: []const u8) bool {
         cmdHelp();
     } else if (std.mem.eql(u8, cmd, "caps")) {
         cmdCaps();
+    } else if (std.mem.eql(u8, cmd, "svc")) {
+        cmdSvc(args[1..]);
     } else if (std.mem.eql(u8, cmd, "ps")) {
-        cmdPs();
+        svcList();
     } else if (std.mem.eql(u8, cmd, "run")) {
-        cmdRun(args[1..]);
-    } else if (std.mem.eql(u8, cmd, "logs")) {
-        cmdLogs(args[1..]);
-    } else if (std.mem.eql(u8, cmd, "stop") or std.mem.eql(u8, cmd, "kill")) {
-        cmdStop(args[1..]);
+        g_con.write("note: use 'svc run <mod> ...' (see 'svc help')\n") catch {};
     } else if (std.mem.eql(u8, cmd, "ls")) {
         cmdLs(args[1..]);
     } else if (std.mem.eql(u8, cmd, "stat")) {
@@ -124,12 +122,9 @@ fn execCommand(line: []const u8) bool {
 fn cmdHelp() void {
     g_con.write(
         \\Commands:
+        \\  svc <subcmd> ...                        Manage services & declarative units (see 'svc help')
+        \\  ps                                      Shortcut for 'svc list'
         \\  caps                                    List granted DSOS capabilities
-        \\  ps                                      List kernel & Wasm services (UPI.LIST)
-        \\  run <mod> [--as <name>] [--daemon]      Spawn Wasm service with explicit grants
-        \\      [--grant <spec>...] [&]             Specs: ufsi[:ro|rw], uci:<scope>[:ro|rw], uni:<scope>, upi[:ro|rw]
-        \\  logs <sid>                              Show captured logs of service <sid>
-        \\  stop|kill <sid>                         Stop a running daemon service (UPI.STOP)
         \\  ls [prefix]                             List files in UFSI (UFSI.LIST)
         \\  cat <path>                              Print file contents from UFSI
         \\  stat <path>                             Stat file in UFSI
@@ -144,6 +139,63 @@ fn cmdHelp() void {
     ) catch {};
 }
 
+fn svcHelp() void {
+    g_con.write(
+        \\svc — DSOS Service Manager (systemctl-style, backed by UPI v1 + UCI v1)
+        \\  svc list | ls                           List all kernel & Wasm services
+        \\  svc status <name|sid>                   Show detailed status, metrics & recent logs
+        \\  svc run <mod> [--as <name>] [--daemon]  Spawn new service directly from a .wasm binary
+        \\      [--restart never|on-failure|always]
+        \\      [--grant <spec>...] [&]             Specs: ufsi[:scope][:ro|rw], uci:<scope>[:ro|rw], uni:<scope>, upi[:ro|rw]
+        \\  svc start <name> [&]                    Start a defined unit from UCI (or restart stopped service)
+        \\  svc stop <name|sid>                     Stop a running service (UPI.STOP)
+        \\  svc restart <name|sid> [&]              Restart an existing service keeping its grants (UPI.RESTART)
+        \\  svc logs <name|sid>                     Show full captured logs of a service (UPI.LOGS)
+        \\  svc units                               List declarative service units stored in UCI
+        \\  svc define <name> <mod> [--daemon|--oneshot] [--restart <pol>] [--grant <spec>...]
+        \\  svc enable <name>                       Enable unit for automatic start on kernel boot
+        \\  svc disable <name>                      Disable unit autostart
+        \\  svc undefine <name>                     Remove unit definition from UCI
+        \\
+    ) catch {};
+}
+
+fn cmdSvc(args: [][]const u8) void {
+    if (args.len == 0 or std.mem.eql(u8, args[0], "help") or std.mem.eql(u8, args[0], "--help")) {
+        svcHelp();
+        return;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls")) {
+        svcList();
+    } else if (std.mem.eql(u8, sub, "status")) {
+        svcStatus(rest);
+    } else if (std.mem.eql(u8, sub, "run")) {
+        svcRun(rest);
+    } else if (std.mem.eql(u8, sub, "start")) {
+        svcStart(rest);
+    } else if (std.mem.eql(u8, sub, "stop") or std.mem.eql(u8, sub, "kill")) {
+        svcStop(rest);
+    } else if (std.mem.eql(u8, sub, "restart")) {
+        svcRestart(rest);
+    } else if (std.mem.eql(u8, sub, "logs")) {
+        svcLogs(rest);
+    } else if (std.mem.eql(u8, sub, "units")) {
+        svcUnits();
+    } else if (std.mem.eql(u8, sub, "define")) {
+        svcDefine(rest);
+    } else if (std.mem.eql(u8, sub, "enable")) {
+        svcSetEnabled(rest, true);
+    } else if (std.mem.eql(u8, sub, "disable")) {
+        svcSetEnabled(rest, false);
+    } else if (std.mem.eql(u8, sub, "undefine") or std.mem.eql(u8, sub, "rm")) {
+        svcUndefine(rest);
+    } else {
+        g_con.printFmt("svc: unknown subcommand '{s}' (try 'svc help')\n", .{sub});
+    }
+}
+
 fn cmdCaps() void {
     const count = dsos.abi.cap_count();
     g_con.printFmt("Granted capabilities ({d}):\n", .{count});
@@ -155,29 +207,97 @@ fn cmdCaps() void {
     }
 }
 
-fn cmdPs() void {
+fn resolveServiceId(proc: dsos.UpiClient, target: []const u8) ?upi.ServiceId {
+    if (std.fmt.parseInt(u64, target, 10)) |num| {
+        return if (num > 0) num else null;
+    } else |_| {}
+
+    var buf: [4096]u8 = undefined;
+    const list = proc.list(&buf) catch return null;
+    var found: ?upi.ServiceId = null;
+    var it = list.iterator();
+    while (it.next()) |s| {
+        if (std.mem.eql(u8, s.name, target)) {
+            found = s.id; // Prefer the most recent instance with this name
+        }
+    }
+    return found;
+}
+
+fn svcList() void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
         return;
     };
     var buf: [4096]u8 = undefined;
     const list = proc.list(&buf) catch |err| {
-        g_con.printFmt("ps error: {s}\n", .{@errorName(err)});
+        g_con.printFmt("svc list error: {s}\n", .{@errorName(err)});
         return;
     };
-    g_con.write("ID   KIND     STATE     EXIT  G    NAME             MODULE\n") catch {};
+    g_con.write("ID   KIND     STATE     EXIT  G    RST  NAME             MODULE\n") catch {};
     var it = list.iterator();
     while (it.next()) |s| {
-        g_con.printFmt("{d:<4} {s:<8} {s:<9} {d:<5} {d:<4} {s:<16} {s}\n", .{
+        g_con.printFmt("{d:<4} {s:<8} {s:<9} {d:<5} {d:<4} {d:<4} {s:<16} {s}\n", .{
             s.id,
             @tagName(s.kind),
             @tagName(s.state),
             s.exit_code,
             s.goroutines,
+            s.restarts,
             s.name,
             s.module_path,
         });
     }
+}
+
+fn svcStatus(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc status <name|sid>\n") catch {};
+        return;
+    }
+    const sid = resolveServiceId(proc, args[0]) orelse {
+        g_con.printFmt("svc status: service '{s}' not found\n", .{args[0]});
+        return;
+    };
+    var ibuf: [1024]u8 = undefined;
+    const info = proc.info(sid, &ibuf) catch |err| {
+        g_con.printFmt("svc status error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    const bullet: []const u8 = switch (info.state) {
+        .running, .starting => "*",
+        .exited => "o",
+        .failed, .killed => "x",
+    };
+    g_con.printFmt("{s} {s} (sid={d})\n", .{ bullet, info.name, info.id });
+    g_con.printFmt("   Kind:    {s} (restart={s}, restarts={d})\n", .{
+        @tagName(info.kind),
+        @tagName(info.restart_policy),
+        info.restarts,
+    });
+    g_con.printFmt("   State:   {s} (exit={d})\n", .{ @tagName(info.state), info.exit_code });
+    g_con.printFmt("   Module:  {s}\n", .{info.module_path});
+    g_con.printFmt("   Metrics: goroutines={d} insns={d} peak_mem={d} B\n", .{
+        info.goroutines,
+        info.instructions,
+        info.peak_mem_bytes,
+    });
+
+    // Show tail of recent logs (like `systemctl status`)
+    var lbuf: [2048]u8 = undefined;
+    if (proc.logs(sid, 0, &lbuf)) |lg| {
+        if (lg.data.len > 0) {
+            g_con.write("   Logs:\n") catch {};
+            var line_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lg.data, "\n"), '\n');
+            while (line_it.next()) |l| {
+                g_con.printFmt("     {s}\n", .{l});
+            }
+        }
+    } else |_| {}
 }
 
 fn parseRightsTag(tag: []const u8) auth.Rights {
@@ -186,15 +306,38 @@ fn parseRightsTag(tag: []const u8) auth.Rights {
     return auth.Rights.read_write;
 }
 
+fn parseRestartPolicy(s: []const u8) ?upi.RestartPolicy {
+    if (std.mem.eql(u8, s, "never")) return .never;
+    if (std.mem.eql(u8, s, "on-failure") or std.mem.eql(u8, s, "on_failure")) return .on_failure;
+    if (std.mem.eql(u8, s, "always")) return .always;
+    return null;
+}
+
+fn restartPolicyName(p: upi.RestartPolicy) []const u8 {
+    return switch (p) {
+        .never => "never",
+        .on_failure => "on-failure",
+        .always => "always",
+    };
+}
+
 fn parseGrantSpec(spec: []const u8) ?upi.CapGrant {
     if (std.mem.eql(u8, spec, "ufsi")) return .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" };
     if (std.mem.startsWith(u8, spec, "ufsi:")) {
-        return .{ .interface = .ufsi, .rights = parseRightsTag(spec["ufsi:".len..]), .scope = "*" };
+        const rest = spec["ufsi:".len..];
+        if (std.mem.eql(u8, rest, "ro") or std.mem.eql(u8, rest, "rw") or std.mem.eql(u8, rest, "all")) {
+            return .{ .interface = .ufsi, .rights = parseRightsTag(rest), .scope = "*" };
+        }
+        if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+            return .{ .interface = .ufsi, .scope = rest[0..colon], .rights = parseRightsTag(rest[colon + 1 ..]) };
+        }
+        return .{ .interface = .ufsi, .scope = rest, .rights = auth.Rights.read_write };
     }
     if (std.mem.eql(u8, spec, "upi")) return .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" };
     if (std.mem.startsWith(u8, spec, "upi:")) {
         return .{ .interface = .upi, .rights = parseRightsTag(spec["upi:".len..]), .scope = "*" };
     }
+    if (std.mem.eql(u8, spec, "uconi")) return .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" };
     if (std.mem.startsWith(u8, spec, "uci:")) {
         const rest = spec["uci:".len..];
         if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
@@ -215,19 +358,34 @@ fn defaultNameFromModule(mod_path: []const u8) []const u8 {
     return trimmed;
 }
 
-fn cmdRun(args: [][]const u8) void {
+fn waitAndReport(proc: dsos.UpiClient, sid: upi.ServiceId) void {
+    const res = proc.wait(sid) catch |err| {
+        g_con.printFmt("wait failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    var lbuf: [2048]u8 = undefined;
+    if (proc.logs(sid, 0, &lbuf)) |lg| {
+        if (lg.data.len > 0) g_con.write(lg.data) catch {};
+    } else |_| {}
+    g_con.printFmt("[sid={d} {s} code={d} goroutines={d} insns={d}]\n", .{
+        sid, @tagName(res.state), res.exit_code, res.goroutines, res.instructions,
+    });
+}
+
+fn svcRun(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
         return;
     };
     if (args.len == 0) {
-        g_con.write("usage: run <module_path> [--as <name>] [--daemon] [--grant <spec>...] [&]\n") catch {};
+        g_con.write("usage: svc run <module_path> [--as <name>] [--daemon] [--restart <pol>] [--grant <spec>...] [&]\n") catch {};
         return;
     }
 
     const mod_path = args[0];
     var name: []const u8 = defaultNameFromModule(mod_path);
     var kind: upi.ServiceKind = .oneshot;
+    var restart_override: ?upi.RestartPolicy = null;
     var background = false;
     var grants_buf: [upi.max_grants]upi.CapGrant = undefined;
     var grant_count: usize = 0;
@@ -241,6 +399,14 @@ fn cmdRun(args: [][]const u8) void {
         } else if (std.mem.eql(u8, a, "--daemon")) {
             kind = .daemon;
             background = true;
+        } else if (std.mem.eql(u8, a, "--oneshot")) {
+            kind = .oneshot;
+        } else if (std.mem.eql(u8, a, "--restart") and i + 1 < args.len) {
+            i += 1;
+            restart_override = parseRestartPolicy(args[i]) orelse {
+                g_con.printFmt("error: invalid restart policy '{s}'\n", .{args[i]});
+                return;
+            };
         } else if (std.mem.eql(u8, a, "&")) {
             background = true;
         } else if (std.mem.eql(u8, a, "--grant") and i + 1 < args.len) {
@@ -261,52 +427,94 @@ fn cmdRun(args: [][]const u8) void {
         }
     }
 
+    const restart_pol = restart_override orelse (if (kind == .daemon) upi.RestartPolicy.on_failure else upi.RestartPolicy.never);
     const sid = proc.spawn(.{
         .kind = kind,
-        .restart_policy = if (kind == .daemon) .on_failure else .never,
+        .restart_policy = restart_pol,
         .fuel = 0,
         .name = name,
         .module_path = mod_path,
         .grants = grants_buf[0..grant_count],
     }) catch |err| {
-        g_con.printFmt("spawn failed: {s}\n", .{@errorName(err)});
+        g_con.printFmt("svc run failed: {s}\n", .{@errorName(err)});
         return;
     };
 
     if (background) {
-        g_con.printFmt("[started sid={d} name={s} kind={s}]\n", .{ sid, name, @tagName(kind) });
+        g_con.printFmt("[started sid={d} name={s} kind={s} restart={s}]\n", .{
+            sid, name, @tagName(kind), restartPolicyName(restart_pol),
+        });
         return;
     }
 
-    const res = proc.wait(sid) catch |err| {
-        g_con.printFmt("wait failed: {s}\n", .{@errorName(err)});
-        return;
-    };
-    var lbuf: [2048]u8 = undefined;
-    if (proc.logs(sid, 0, &lbuf)) |lg| {
-        if (lg.data.len > 0) g_con.write(lg.data) catch {};
-    } else |_| {}
-    g_con.printFmt("[sid={d} {s} code={d} goroutines={d} insns={d}]\n", .{
-        sid, @tagName(res.state), res.exit_code, res.goroutines, res.instructions,
-    });
+    waitAndReport(proc, sid);
 }
 
-fn cmdLogs(args: [][]const u8) void {
+fn svcStop(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
         return;
     };
     if (args.len < 1) {
-        g_con.write("usage: logs <sid>\n") catch {};
+        g_con.write("usage: svc stop <name|sid>\n") catch {};
         return;
     }
-    const sid = std.fmt.parseInt(u64, args[0], 10) catch {
-        g_con.write("error: invalid service id\n") catch {};
+    const sid = resolveServiceId(proc, args[0]) orelse {
+        g_con.printFmt("svc stop: service '{s}' not found\n", .{args[0]});
+        return;
+    };
+    proc.stop(sid) catch |err| {
+        g_con.printFmt("svc stop error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("stop requested for {s} (sid={d})\n", .{ args[0], sid });
+}
+
+fn svcRestart(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc restart <name|sid> [&]\n") catch {};
+        return;
+    }
+    const background = args.len >= 2 and std.mem.eql(u8, args[1], "&");
+    const sid = resolveServiceId(proc, args[0]) orelse {
+        g_con.printFmt("svc restart: service '{s}' not found\n", .{args[0]});
+        return;
+    };
+    var ibuf: [1024]u8 = undefined;
+    const prev_info = proc.info(sid, &ibuf) catch null;
+
+    proc.restart(sid) catch |err| {
+        g_con.printFmt("svc restart error: {s}\n", .{@errorName(err)});
+        return;
+    };
+
+    if (!background and prev_info != null and prev_info.?.kind == .oneshot) {
+        waitAndReport(proc, sid);
+    } else {
+        g_con.printFmt("restarted {s} (sid={d})\n", .{ args[0], sid });
+    }
+}
+
+fn svcLogs(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc logs <name|sid>\n") catch {};
+        return;
+    }
+    const sid = resolveServiceId(proc, args[0]) orelse {
+        g_con.printFmt("svc logs: service '{s}' not found\n", .{args[0]});
         return;
     };
     var lbuf: [4096]u8 = undefined;
     const lg = proc.logs(sid, 0, &lbuf) catch |err| {
-        g_con.printFmt("logs error: {s}\n", .{@errorName(err)});
+        g_con.printFmt("svc logs error: {s}\n", .{@errorName(err)});
         return;
     };
     if (lg.data.len == 0) {
@@ -316,24 +524,253 @@ fn cmdLogs(args: [][]const u8) void {
     }
 }
 
-fn cmdStop(args: [][]const u8) void {
+fn svcDefine(args: [][]const u8) void {
+    const cfg = g_uci orelse {
+        g_con.write("error: no UCI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: svc define <name> <module> [--daemon|--oneshot] [--restart <pol>] [--grant <spec>...]\n") catch {};
+        return;
+    }
+    const name = args[0];
+    const mod_path = args[1];
+    var kind: upi.ServiceKind = .daemon;
+    var restart_override: ?upi.RestartPolicy = null;
+    var grants_joined: [512]u8 = undefined;
+    var grants_len: usize = 0;
+
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--daemon")) {
+            kind = .daemon;
+        } else if (std.mem.eql(u8, a, "--oneshot")) {
+            kind = .oneshot;
+        } else if (std.mem.eql(u8, a, "--restart") and i + 1 < args.len) {
+            i += 1;
+            restart_override = parseRestartPolicy(args[i]) orelse {
+                g_con.printFmt("error: invalid restart policy '{s}'\n", .{args[i]});
+                return;
+            };
+        } else if (std.mem.eql(u8, a, "--grant") and i + 1 < args.len) {
+            i += 1;
+            if (parseGrantSpec(args[i]) == null) {
+                g_con.printFmt("error: invalid grant spec '{s}'\n", .{args[i]});
+                return;
+            }
+            if (grants_len > 0) {
+                if (grants_len >= grants_joined.len) return;
+                grants_joined[grants_len] = ',';
+                grants_len += 1;
+            }
+            if (grants_len + args[i].len > grants_joined.len) return;
+            @memcpy(grants_joined[grants_len..][0..args[i].len], args[i]);
+            grants_len += args[i].len;
+        } else {
+            g_con.printFmt("error: unknown flag '{s}'\n", .{a});
+            return;
+        }
+    }
+
+    const restart_pol = restart_override orelse (if (kind == .daemon) upi.RestartPolicy.on_failure else upi.RestartPolicy.never);
+    var kbuf: [128]u8 = undefined;
+
+    const k_mod = std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{name}) catch return;
+    cfg.set(k_mod, mod_path) catch |err| {
+        g_con.printFmt("svc define error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    const k_kind = std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{name}) catch return;
+    cfg.set(k_kind, @tagName(kind)) catch {};
+    const k_rst = std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{name}) catch return;
+    cfg.set(k_rst, restartPolicyName(restart_pol)) catch {};
+    const k_gr = std.fmt.bufPrint(&kbuf, "svc.{s}.grants", .{name}) catch return;
+    if (grants_len > 0) {
+        cfg.set(k_gr, grants_joined[0..grants_len]) catch {};
+    } else {
+        _ = cfg.delete(k_gr) catch {};
+    }
+    const k_en = std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{name}) catch return;
+    var tmp: [16]u8 = undefined;
+    if ((cfg.get(k_en, &tmp) catch null) == null) {
+        cfg.set(k_en, "false") catch {};
+    }
+
+    g_con.printFmt("defined unit '{s}' ({s}, kind={s}, restart={s})\n", .{
+        name, mod_path, @tagName(kind), restartPolicyName(restart_pol),
+    });
+}
+
+fn svcStart(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
         return;
     };
     if (args.len < 1) {
-        g_con.write("usage: stop <sid>\n") catch {};
+        g_con.write("usage: svc start <unit_name> [&]\n") catch {};
         return;
     }
-    const sid = std.fmt.parseInt(u64, args[0], 10) catch {
-        g_con.write("error: invalid service id\n") catch {};
+    const name = args[0];
+    const background_flag = args.len >= 2 and std.mem.eql(u8, args[1], "&");
+
+    // 1. Check for a declarative unit definition in UCI (`svc.<name>.module`)
+    if (g_uci) |cfg| {
+        var kbuf: [128]u8 = undefined;
+        var mod_buf: [upi.max_module_len]u8 = undefined;
+        const k_mod = std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{name}) catch return;
+        if (cfg.get(k_mod, &mod_buf) catch null) |mod_path| {
+            var kind_buf: [32]u8 = undefined;
+            const k_kind = std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{name}) catch return;
+            const kind_str = (cfg.get(k_kind, &kind_buf) catch null) orelse "daemon";
+            const kind: upi.ServiceKind = if (std.mem.eql(u8, kind_str, "oneshot")) .oneshot else .daemon;
+
+            var rst_buf: [32]u8 = undefined;
+            const k_rst = std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{name}) catch return;
+            const rst_str = (cfg.get(k_rst, &rst_buf) catch null) orelse (if (kind == .daemon) "on-failure" else "never");
+            const restart_pol = parseRestartPolicy(rst_str) orelse .on_failure;
+
+            var gr_buf: [512]u8 = undefined;
+            const k_gr = std.fmt.bufPrint(&kbuf, "svc.{s}.grants", .{name}) catch return;
+            const gr_str = (cfg.get(k_gr, &gr_buf) catch null) orelse "";
+
+            var grants_arr: [upi.max_grants]upi.CapGrant = undefined;
+            var g_count: usize = 0;
+            var it = std.mem.tokenizeAny(u8, gr_str, ", \t");
+            while (it.next()) |spec| {
+                if (g_count >= upi.max_grants) break;
+                if (parseGrantSpec(spec)) |g| {
+                    grants_arr[g_count] = g;
+                    g_count += 1;
+                }
+            }
+
+            const sid = proc.spawn(.{
+                .kind = kind,
+                .restart_policy = restart_pol,
+                .fuel = 0,
+                .name = name,
+                .module_path = mod_path,
+                .grants = grants_arr[0..g_count],
+            }) catch |err| {
+                g_con.printFmt("svc start failed: {s}\n", .{@errorName(err)});
+                return;
+            };
+
+            if (kind == .daemon or background_flag) {
+                g_con.printFmt("[started unit={s} sid={d} kind={s} restart={s}]\n", .{
+                    name, sid, @tagName(kind), restartPolicyName(restart_pol),
+                });
+            } else {
+                waitAndReport(proc, sid);
+            }
+            return;
+        }
+    }
+
+    // 2. Fallback: if a service with this name/ID already exists in the kernel table, restart it.
+    if (resolveServiceId(proc, name)) |sid| {
+        proc.restart(sid) catch |err| {
+            g_con.printFmt("svc start error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        g_con.printFmt("started existing service {s} (sid={d})\n", .{ name, sid });
+        return;
+    }
+
+    g_con.printFmt("svc start: unit '{s}' not found (use 'svc define' or 'svc run')\n", .{name});
+}
+
+fn svcUnits() void {
+    const cfg = g_uci orelse {
+        g_con.write("error: no UCI capability\n") catch {};
         return;
     };
-    proc.stop(sid) catch |err| {
-        g_con.printFmt("stop error: {s}\n", .{@errorName(err)});
+    var lbuf: [2048]u8 = undefined;
+    const kl = cfg.list("svc.", &lbuf) catch |err| {
+        g_con.printFmt("svc units error: {s}\n", .{@errorName(err)});
         return;
     };
-    g_con.printFmt("stop requested for sid={d}\n", .{sid});
+    var found_any = false;
+    var it = kl.iterator();
+    while (it.next()) |k| {
+        if (!std.mem.endsWith(u8, k, ".module")) continue;
+        const unit_name = k["svc.".len .. k.len - ".module".len];
+        if (unit_name.len == 0 or std.mem.indexOfScalar(u8, unit_name, '.') != null) continue;
+        if (!found_any) {
+            g_con.write("UNIT             ENABLED  KIND     RESTART     MODULE\n") catch {};
+            found_any = true;
+        }
+        var kbuf: [128]u8 = undefined;
+        var mod_buf: [upi.max_module_len]u8 = undefined;
+        var kind_buf: [32]u8 = undefined;
+        var rst_buf: [32]u8 = undefined;
+        var en_buf: [16]u8 = undefined;
+
+        const mod_str = (cfg.get(k, &mod_buf) catch null) orelse "?";
+        const k_kind = std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{unit_name}) catch continue;
+        const kind_str = (cfg.get(k_kind, &kind_buf) catch null) orelse "daemon";
+        const k_rst = std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{unit_name}) catch continue;
+        const rst_str = (cfg.get(k_rst, &rst_buf) catch null) orelse "on-failure";
+        const k_en = std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{unit_name}) catch continue;
+        const en_str = (cfg.get(k_en, &en_buf) catch null) orelse "false";
+
+        g_con.printFmt("{s:<16} {s:<8} {s:<8} {s:<11} {s}\n", .{
+            unit_name, en_str, kind_str, rst_str, mod_str,
+        });
+    }
+    if (!found_any) {
+        g_con.write("(no defined units; use 'svc define <name> <module> ...')\n") catch {};
+    }
+}
+
+fn svcSetEnabled(args: [][]const u8, enabled: bool) void {
+    const cfg = g_uci orelse {
+        g_con.write("error: no UCI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.printFmt("usage: svc {s} <unit_name>\n", .{if (enabled) "enable" else "disable"});
+        return;
+    }
+    const name = args[0];
+    var kbuf: [128]u8 = undefined;
+    var tmp: [upi.max_module_len]u8 = undefined;
+    const k_mod = std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{name}) catch return;
+    if ((cfg.get(k_mod, &tmp) catch null) == null) {
+        g_con.printFmt("svc: unit '{s}' is not defined\n", .{name});
+        return;
+    }
+    const k_en = std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{name}) catch return;
+    cfg.set(k_en, if (enabled) "true" else "false") catch |err| {
+        g_con.printFmt("svc error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("unit '{s}' {s}\n", .{ name, if (enabled) "enabled" else "disabled" });
+}
+
+fn svcUndefine(args: [][]const u8) void {
+    const cfg = g_uci orelse {
+        g_con.write("error: no UCI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc undefine <unit_name>\n") catch {};
+        return;
+    }
+    const name = args[0];
+    var kbuf: [128]u8 = undefined;
+    var removed_any = false;
+    const fields = [_][]const u8{ "module", "kind", "restart", "grants", "enabled" };
+    for (fields) |field| {
+        const k = std.fmt.bufPrint(&kbuf, "svc.{s}.{s}", .{ name, field }) catch continue;
+        if (cfg.delete(k) catch false) removed_any = true;
+    }
+    if (removed_any) {
+        g_con.printFmt("undefined unit '{s}'\n", .{name});
+    } else {
+        g_con.printFmt("svc undefine: unit '{s}' not found\n", .{name});
+    }
 }
 
 fn cmdLs(args: [][]const u8) void {

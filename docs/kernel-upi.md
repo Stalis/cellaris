@@ -25,6 +25,7 @@ Exposed to authorized guests (such as a future `dsh.wasm` shell or orchestrator)
 | `4` | `WAIT` | `service_id` | `state \| exit_code \| instructions \| goroutines` | `read` |
 | `5` | `STOP` | `service_id` | `(empty)` | `delete` |
 | `6` | `LOGS` | `service_id \| offset \| max_len` | `total_len \| data` | `read` |
+| `7` | `RESTART` | `service_id` | `(empty)` | `write` |
 
 ## 3. Clean Preemptive Stopping
 
@@ -47,20 +48,18 @@ zig build
 zig build run-qemu          # or: zig build run-qemu -Dhvf=true
 ```
 
-Example session inside `dsh.wasm`:
+Example session inside `dsh.wasm` using the built-in `svc` service manager:
 ```text
 dsh> caps
-dsh> ps
-dsh> ls
-dsh> touch /notes.txt
-dsh> write /notes.txt hello DSOS
-dsh> cat /notes.txt
-dsh> cp /notes.txt /notes-bak.txt
-dsh> mv /notes-bak.txt /archive.txt
-dsh> rm /archive.txt
-dsh> run /http-server.wasm --as webapp --daemon --grant ufsi --grant uci:webapp.:ro --grant uni:tcp:127.0.0.1:8080
-dsh> ps
-dsh> logs 7
-dsh> stop 7
+dsh> svc list
+dsh> svc units
+dsh> svc run /http-server.wasm --as webapp --daemon --grant ufsi --grant uci:webapp.:ro --grant uni:tcp:127.0.0.1:8080
+dsh> svc status webapp
+dsh> svc restart webapp
+dsh> svc logs webapp
+dsh> svc stop webapp
+dsh> svc define myweb /http-server.wasm --daemon --restart on-failure --grant ufsi --grant uci:webapp.:ro
+dsh> svc enable myweb
+dsh> svc start myweb
 dsh> exit
 ```

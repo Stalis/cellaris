@@ -109,7 +109,17 @@ fn bootAndRun(gpa: std.mem.Allocator, _: *heap_mod.KernelHeap) !void {
     try kern.seedConfig("system.mode", "bare-metal");
     try kern.seedConfig("app_beta.secret", "kernel-protected-secret");
 
-    uart.print("[kernel] installed {d} Wasm modules into RamFs; launching /dsh.wasm...\n", .{boot_modules.len});
+    // Pre-defined declarative service unit example (disabled by default; start via `svc start demo-go`)
+    try kern.seedConfig("svc.demo-go.module", "/uti-app.wasm");
+    try kern.seedConfig("svc.demo-go.kind", "oneshot");
+    try kern.seedConfig("svc.demo-go.restart", "never");
+    try kern.seedConfig("svc.demo-go.enabled", "false");
+
+    const auto_started = try kern.startEnabledUnits();
+    uart.print(
+        "[kernel] installed {d} Wasm modules into RamFs (autostart units={d}); launching /dsh.wasm...\n",
+        .{ boot_modules.len, auto_started },
+    );
 
     const dsh_sid = try kern.spawnService(.{
         .kind = .daemon,

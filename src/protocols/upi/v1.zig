@@ -16,14 +16,17 @@
 //!         ok : ServiceInfo
 //!   WAIT  req: service_id u64
 //!         ok : state u8 | exit_code i32 | instructions u64 | goroutines u32
-//!   STOP  req: service_id u64
-//!         ok : (empty)
-//!   LOGS  req: service_id u64 | offset u32 | max_len u32
-//!         ok : total_len u32 | data_len u32 | data
+//!   STOP    req: service_id u64
+//!           ok : (empty)
+//!   LOGS    req: service_id u64 | offset u32 | max_len u32
+//!           ok : total_len u32 | data_len u32 | data
+//!   RESTART req: service_id u64
+//!           ok : (empty)
 //!
 //!   ServiceInfo:
-//!     service_id u64 | kind u8 | state u8 | exit_code i32 | goroutines u32 |
-//!     instructions u64 | name_len u16 | name | module_len u16 | module
+//!     service_id u64 | kind u8 | state u8 | restart_policy u8 | exit_code i32 |
+//!     goroutines u32 | restarts u32 | instructions u64 | peak_mem_bytes u64 |
+//!     name_len u16 | name | module_len u16 | module
 const std = @import("std");
 const wire = @import("../core/wire.zig");
 const auth = @import("../core/auth.zig");
@@ -72,6 +75,7 @@ pub const Opcode = enum(u16) {
     wait = 4,
     stop = 5,
     logs = 6,
+    restart = 7,
 };
 
 pub const CapGrant = struct {
@@ -109,9 +113,12 @@ pub const ServiceInfo = struct {
     id: ServiceId,
     kind: ServiceKind,
     state: ServiceState,
+    restart_policy: RestartPolicy = .never,
     exit_code: i32,
     goroutines: u32,
+    restarts: u32 = 0,
     instructions: u64,
+    peak_mem_bytes: u64 = 0,
     name: []const u8,
     module_path: []const u8,
 };
@@ -157,6 +164,7 @@ pub const Request = union(Opcode) {
     wait: struct { id: ServiceId },
     stop: struct { id: ServiceId },
     logs: struct { id: ServiceId, offset: u32 = 0, max_len: u32 = 4096 },
+    restart: struct { id: ServiceId },
 };
 
 pub const DecodedRequest = union(Opcode) {
@@ -166,6 +174,7 @@ pub const DecodedRequest = union(Opcode) {
     wait: struct { id: ServiceId },
     stop: struct { id: ServiceId },
     logs: struct { id: ServiceId, offset: u32, max_len: u32 },
+    restart: struct { id: ServiceId },
 };
 
 pub const Result = union(Opcode) {
@@ -175,6 +184,7 @@ pub const Result = union(Opcode) {
     wait: WaitResult,
     stop: void,
     logs: LogsResult,
+    restart: void,
 };
 
 pub const DecodeError = error{
@@ -220,6 +230,7 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u32, r.offset);
             try e.int(u32, r.max_len);
         },
+        .restart => |r| try e.int(u64, r.id),
     }
     return e.written();
 }
@@ -291,6 +302,11 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!DecodedReques
             if (max_len > max_logs_chunk) return error.InvalidArgument;
             break :blk .{ .logs = .{ .id = id, .offset = off, .max_len = max_len } };
         },
+        .restart => blk: {
+            const id = try d.int(u64);
+            if (id == 0) return error.InvalidArgument;
+            break :blk .{ .restart = .{ .id = id } };
+        },
     };
     try d.finish();
     return req;
@@ -300,9 +316,12 @@ pub fn encodeServiceInfo(e: *wire.Encoder, info: ServiceInfo) wire.Encoder.Error
     try e.int(u64, info.id);
     try e.int(u8, @intFromEnum(info.kind));
     try e.int(u8, @intFromEnum(info.state));
+    try e.int(u8, @intFromEnum(info.restart_policy));
     try e.int(i32, info.exit_code);
     try e.int(u32, info.goroutines);
+    try e.int(u32, info.restarts);
     try e.int(u64, info.instructions);
+    try e.int(u64, info.peak_mem_bytes);
     try e.int(u16, @intCast(info.name.len));
     try e.bytes(info.name);
     try e.int(u16, @intCast(info.module_path.len));
@@ -313,9 +332,12 @@ pub fn decodeServiceInfo(d: *wire.Decoder) DecodeError!ServiceInfo {
     const id = try d.int(u64);
     const kind = std.enums.fromInt(ServiceKind, try d.int(u8)) orelse return error.Malformed;
     const state = std.enums.fromInt(ServiceState, try d.int(u8)) orelse return error.Malformed;
+    const restart_policy = std.enums.fromInt(RestartPolicy, try d.int(u8)) orelse return error.Malformed;
     const exit_code = try d.int(i32);
     const goroutines = try d.int(u32);
+    const restarts = try d.int(u32);
     const instructions = try d.int(u64);
+    const peak_mem_bytes = try d.int(u64);
     const nlen = try d.int(u16);
     const name = try d.take(nlen);
     const mlen = try d.int(u16);
@@ -324,9 +346,12 @@ pub fn decodeServiceInfo(d: *wire.Decoder) DecodeError!ServiceInfo {
         .id = id,
         .kind = kind,
         .state = state,
+        .restart_policy = restart_policy,
         .exit_code = exit_code,
         .goroutines = goroutines,
+        .restarts = restarts,
         .instructions = instructions,
+        .peak_mem_bytes = peak_mem_bytes,
         .name = name,
         .module_path = mod_path,
     };
@@ -353,6 +378,7 @@ pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u32, @intCast(lg.data.len));
             try e.bytes(lg.data);
         },
+        .restart => {},
     }
     return e.written();
 }
@@ -391,6 +417,7 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
             const data = try d.take(dlen);
             break :blk .{ .logs = .{ .total_len = total_len, .data = data } };
         },
+        .restart => .restart,
     };
     try d.finish();
     return res;

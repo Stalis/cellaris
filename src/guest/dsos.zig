@@ -585,6 +585,17 @@ pub const UpiClient = struct {
         return res.list;
     }
 
+    pub fn info(self: UpiClient, id: upi.ServiceId, out_buf: []u8) GuestError!upi.ServiceInfo {
+        var req_buf: [16]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .info = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.info), payload);
+        const w = try waitRaw(self.cap_id, op_id, -1, out_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.info, w.payload) catch return error.ProtocolError;
+        return res.info;
+    }
+
     pub fn wait(self: UpiClient, id: upi.ServiceId) GuestError!upi.WaitResult {
         var req_buf: [16]u8 = undefined;
         const payload = upi.encodeRequest(.{ .wait = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
@@ -601,6 +612,16 @@ pub const UpiClient = struct {
         var req_buf: [16]u8 = undefined;
         const payload = upi.encodeRequest(.{ .stop = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
         const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.stop), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn restart(self: UpiClient, id: upi.ServiceId) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .restart = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.restart), payload);
         var resp_buf: [16]u8 = undefined;
         const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
         if (w.meta.kind == 1) return mapWireErr(w.meta.value);
