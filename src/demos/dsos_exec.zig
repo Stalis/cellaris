@@ -67,6 +67,9 @@ pub fn main(init: std.process.Init) !void {
             \\  --scope <prefix>       Authorized key prefix (default: <subject>.)
             \\  --rights <rwdla>       Token rights bitmask (default: rwdl)
             \\  --auth-secret <secret> Cluster secret used to sign tokens (default: dsos-dev-secret)
+            \\  --no-uti               Disable UTI v1 goroutine scheduler capability
+            \\  --quantum <N>          Fuel quantum per goroutine turn (default: 4096)
+            \\  --real-clock           Use real wall-clock sleep for UTI.SLEEP (default: virtual clock)
             \\  --fuel <N>             Wasm instruction budget (default: 50000000)
             \\
         , .{});
@@ -84,6 +87,9 @@ pub fn main(init: std.process.Init) !void {
     var rights_str: []const u8 = "rwdl";
     var secret: []const u8 = "dsos-dev-secret";
     var fuel: u64 = 50_000_000;
+    var enable_uti = true;
+    var quantum: u64 = 4096;
+    var real_clock = false;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -115,6 +121,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--auth-secret") and i + 1 < args.len) {
             i += 1;
             secret = args[i];
+        } else if (std.mem.eql(u8, args[i], "--no-uti")) {
+            enable_uti = false;
+        } else if (std.mem.eql(u8, args[i], "--quantum") and i + 1 < args.len) {
+            i += 1;
+            quantum = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--real-clock")) {
+            real_clock = true;
         } else if (std.mem.eql(u8, args[i], "--fuel") and i + 1 < args.len) {
             i += 1;
             fuel = try std.fmt.parseInt(u64, args[i], 10);
@@ -234,17 +247,31 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    try out.print("[dsos-exec] verifying & executing {s} (fuel={d})...\n", .{ wasm_path, fuel });
+    try out.print("[dsos-exec] verifying & executing {s} (fuel={d}, uti={})...\n", .{ wasm_path, fuel, enable_uti });
     try out.flush();
 
-    const res = wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = fuel }) catch |err| {
-        try out.print("[dsos-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
-        try out.flush();
-        return err;
-    };
-
-    try out.print("[dsos-exec] exit_code={d} instructions={d} fuel_left={d}\n", .{
-        res.exit_code, res.instructions_executed, res.fuel_remaining,
-    });
+    if (enable_uti) {
+        const stats = wasm.executeScheduled(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = fuel }, .{
+            .quantum = quantum,
+            .virtual_clock = !real_clock,
+            .io = io,
+        }) catch |err| {
+            try out.print("[dsos-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
+            try out.flush();
+            return err;
+        };
+        try out.print("[dsos-exec] exit_code={d} goroutines={d} switches={d} instructions={d} fuel_left={d}\n", .{
+            stats.exit_code, stats.goroutines_spawned, stats.context_switches, stats.instructions_executed, stats.fuel_remaining,
+        });
+    } else {
+        const res = wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = fuel }) catch |err| {
+            try out.print("[dsos-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
+            try out.flush();
+            return err;
+        };
+        try out.print("[dsos-exec] exit_code={d} instructions={d} fuel_left={d}\n", .{
+            res.exit_code, res.instructions_executed, res.fuel_remaining,
+        });
+    }
     try out.flush();
 }

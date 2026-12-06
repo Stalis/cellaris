@@ -82,6 +82,7 @@ pub const ErrorCode = enum(u16) {
     resource_exhausted = 21,
     internal_error = 22,
     invalid_argument = 23,
+    channel_closed = 24,
     _,
 };
 

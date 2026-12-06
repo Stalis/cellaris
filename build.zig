@@ -123,6 +123,35 @@ pub fn build(b: *std.Build) void {
     uci_guest_wasm.rdynamic = true;
     b.installArtifact(uci_guest_wasm);
 
+    const uti_guest_wasm = b.addExecutable(.{
+        .name = "uti-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/uti_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    uti_guest_wasm.entry = .disabled;
+    uti_guest_wasm.rdynamic = true;
+    b.installArtifact(uti_guest_wasm);
+
+    const deadlock_guest_wasm = b.addExecutable(.{
+        .name = "deadlock-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/deadlock_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    deadlock_guest_wasm.entry = .disabled;
+    deadlock_guest_wasm.rdynamic = true;
+
     const rogue_guest_wasm = b.addExecutable(.{
         .name = "rogue-app",
         .root_module = b.createModule(.{
@@ -140,15 +169,18 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("config_server_exe_path", config_server_exe.getEmittedBin());
     test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm.getEmittedBin());
     test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 
     const test_options_mod = test_options.createModule();
 
-    // Dedicated sandbox-friendly test step (Wasm + Auth + UCI, no sockets required)
-    const wasm_test_step = b.step("test-wasm", "Run WebAssembly, Auth, and UCI sandbox tests (no sockets)");
+    // Dedicated sandbox-friendly test step (Wasm + Auth + UCI + UTI, no sockets required)
+    const wasm_test_step = b.step("test-wasm", "Run WebAssembly, Auth, UCI, and UTI goroutine tests (no sockets)");
     for ([_][]const u8{
         "tests/protocol/auth_uci_test.zig",
         "tests/exec/wasm_test.zig",
+        "tests/exec/uti_test.zig",
     }) |root_path| {
         const t = b.addTest(.{
             .root_module = b.createModule(.{
@@ -167,7 +199,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Full test step
-    const test_step = b.step("test", "Run all unit, protocol, auth, UCI, runtime, wasm, and integration tests");
+    const test_step = b.step("test", "Run all unit, protocol, auth, UCI, UTI, runtime, wasm, and integration tests");
 
     const test_roots = [_][]const u8{
         "src/root.zig",
@@ -177,6 +209,7 @@ pub fn build(b: *std.Build) void {
         "tests/protocol/ufsi_fs_test.zig",
         "tests/runtime/runtime_test.zig",
         "tests/exec/wasm_test.zig",
+        "tests/exec/uti_test.zig",
         "tests/integration/integration_test.zig",
     };
 

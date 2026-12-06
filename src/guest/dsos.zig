@@ -8,6 +8,7 @@ const protocols = @import("protocols");
 pub const wire = protocols.wire;
 pub const auth = protocols.auth;
 pub const ufsi = protocols.ufsi;
+pub const uti = protocols.uti;
 pub const uci = protocols.uci;
 
 pub const abi = struct {
@@ -73,6 +74,7 @@ pub const GuestError = error{
     PermissionDenied,
     InvalidOffset,
     ResourceExhausted,
+    ChannelClosed,
 };
 
 pub fn submitRaw(cap_id: i32, opcode: u16, payload: []const u8) GuestError!u64 {
@@ -112,6 +114,7 @@ fn mapWireErr(code: u32) GuestError {
         .permission_denied => error.PermissionDenied,
         .invalid_offset => error.InvalidOffset,
         .resource_exhausted => error.ResourceExhausted,
+        .channel_closed => error.ChannelClosed,
         else => error.ServiceFailed,
     };
 }
@@ -265,5 +268,158 @@ pub const UciClient = struct {
         if (w.meta.kind != 0) return error.OutcomeUnknown;
         const res = uci.decodeResult(.list, w.payload) catch return error.ProtocolError;
         return res.list;
+    }
+};
+
+/// Freestanding Go-style UTI v1 client (goroutines, channels, select, timers).
+pub const UtiClient = struct {
+    cap_id: i32,
+
+    pub const GoroutineFn = *const fn (u64) callconv(.c) i64;
+
+    pub const SelectOutcome = struct {
+        selected_arm: u8,
+        closed: bool,
+        data: []const u8,
+
+        pub fn isDefault(self: SelectOutcome) bool {
+            return self.selected_arm == uti.select_default_arm;
+        }
+    };
+
+    pub fn discover() ?UtiClient {
+        const cap = findCapability(uti.interface_id, uti.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn spawn(self: UtiClient, func: GoroutineFn, arg: u64) GuestError!uti.GoroutineId {
+        return self.spawnWithStack(func, arg, 0);
+    }
+
+    pub fn spawnWithStack(self: UtiClient, func: GoroutineFn, arg: u64, stack_size: u32) GuestError!uti.GoroutineId {
+        var req_buf: [32]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .spawn = .{
+            .func_ref = @intCast(@intFromPtr(func)),
+            .arg = arg,
+            .stack_size = stack_size,
+        } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.spawn), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.spawn, w.payload) catch return error.ProtocolError;
+        return res.spawn;
+    }
+
+    pub fn yield(self: UtiClient) GuestError!void {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.yield), &.{});
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn sleep(self: UtiClient, duration_ms: u64) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .sleep = .{ .duration_ms = duration_ms } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.sleep), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn join(self: UtiClient, gid: uti.GoroutineId) GuestError!i64 {
+        var req_buf: [16]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .join = .{ .gid = gid } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.join), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.join, w.payload) catch return error.ProtocolError;
+        return res.join;
+    }
+
+    pub fn selfId(self: UtiClient) GuestError!uti.GoroutineId {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.self_id), &.{});
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.self_id, w.payload) catch return error.ProtocolError;
+        return res.self_id;
+    }
+
+    pub fn chanCreate(self: UtiClient, capacity: u32) GuestError!uti.ChanHandle {
+        var req_buf: [16]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .chan_create = .{ .capacity = capacity } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.chan_create), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.chan_create, w.payload) catch return error.ProtocolError;
+        return res.chan_create;
+    }
+
+    pub fn chanSend(self: UtiClient, handle: uti.ChanHandle, data: []const u8) GuestError!void {
+        var req_buf: [4096]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .chan_send = .{ .handle = handle, .data = data } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.chan_send), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    /// Receives from channel. Returns `null` when channel is closed & drained.
+    pub fn chanRecv(self: UtiClient, handle: uti.ChanHandle, out_buf: []u8) GuestError!?[]const u8 {
+        var req_buf: [16]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .chan_recv = .{ .handle = handle } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.chan_recv), payload);
+        var resp_buf: [4096]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.chan_recv, w.payload) catch return error.ProtocolError;
+        if (res.chan_recv.closed) return null;
+        const n = res.chan_recv.data.len;
+        if (n > out_buf.len) return error.ResourceExhausted;
+        @memcpy(out_buf[0..n], res.chan_recv.data);
+        return out_buf[0..n];
+    }
+
+    pub fn chanClose(self: UtiClient, handle: uti.ChanHandle) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .chan_close = .{ .handle = handle } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.chan_close), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn chanSelect(self: UtiClient, non_blocking: bool, arms: []const uti.SelectArm, out_buf: []u8) GuestError!SelectOutcome {
+        var req_buf: [4096]u8 = undefined;
+        const payload = uti.encodeRequest(.{ .chan_select = .{
+            .non_blocking = non_blocking,
+            .arms = arms,
+        } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uti.Opcode.chan_select), payload);
+        var resp_buf: [4096]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uti.decodeResult(.chan_select, w.payload) catch return error.ProtocolError;
+        const n = res.chan_select.data.len;
+        if (n > out_buf.len) return error.ResourceExhausted;
+        @memcpy(out_buf[0..n], res.chan_select.data);
+        return .{
+            .selected_arm = res.chan_select.selected_arm,
+            .closed = res.chan_select.closed,
+            .data = out_buf[0..n],
+        };
     }
 };
