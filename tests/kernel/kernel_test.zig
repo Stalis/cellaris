@@ -120,8 +120,8 @@ test "kernel service manager: daemon with unlimited fuel stops cleanly via UPI.S
         .module_path = "/spin-daemon.wasm",
     });
 
-    // Let it spin for a moment, then stop via kernel UPI.STOP
-    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(15), .awake) catch {};
+    // Step the single-loop kernel a few turns so the daemon executes instructions, then stop via UPI.STOP
+    for (0..4) |_| _ = kern.step();
     try kern.stopService(sid);
 
     const res = try kern.waitService(sid);
@@ -272,4 +272,165 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
     try std.testing.expect(kern.fs.stat("/greeting.txt").exists);
     try std.testing.expect(!kern.fs.stat("/copy.txt").exists);
     try std.testing.expect(!kern.fs.stat("/moved.txt").exists);
+}
+
+test "quota allocator: enforces byte limit, tracks peak, and reclaims on free" {
+    const gpa = std.testing.allocator;
+    var qa = dsos.quota.QuotaAllocator.init(gpa, 128);
+    const alloc = qa.allocator();
+
+    const a = try alloc.alloc(u8, 64);
+    try std.testing.expectEqual(@as(usize, 64), qa.used());
+    try std.testing.expectEqual(@as(usize, 64), qa.peak());
+
+    const b = try alloc.alloc(u8, 64);
+    try std.testing.expectEqual(@as(usize, 128), qa.used());
+    try std.testing.expectError(error.OutOfMemory, alloc.alloc(u8, 1));
+
+    alloc.free(a);
+    try std.testing.expectEqual(@as(usize, 64), qa.used());
+    try std.testing.expectEqual(@as(usize, 128), qa.peak());
+
+    const c = try alloc.alloc(u8, 64);
+    alloc.free(b);
+    alloc.free(c);
+    try std.testing.expectEqual(@as(usize, 0), qa.used());
+}
+
+test "initrd: pack and unpack into Kernel RamFs" {
+    const gpa = std.testing.allocator;
+    const entries = [_]dsos.initrd.Entry{
+        .{ .path = "/a.wasm", .data = "wasm-bytes-a" },
+        .{ .path = "/b.txt", .data = "hello initrd" },
+    };
+    const archive = try dsos.initrd.pack(gpa, &entries);
+    defer gpa.free(archive);
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
+    defer kern.deinit();
+
+    const count = try dsos.initrd.unpackInto(archive, kern);
+    try std.testing.expectEqual(@as(u16, 2), count);
+    try std.testing.expectEqual(@as(u64, 12), kern.fs.stat("/a.wasm").size);
+    try std.testing.expectEqual(@as(u64, 12), kern.fs.stat("/b.txt").size);
+
+    try std.testing.expectError(error.InvalidMagic, dsos.initrd.iterate("BADMAGIC"));
+}
+
+test "ramfs capability enforcement: scope prefix and read-only rights" {
+    const gpa = std.testing.allocator;
+    var fs = dsos.ramfs.RamFs.initFreestanding(gpa, .{});
+    defer fs.deinit();
+
+    // Seed two files with admin session (no principal)
+    var admin_sess: dsos.ramfs.SessionState = undefined;
+    fs.initSession(&admin_sess);
+    defer fs.deinitSession(&admin_sess);
+    inline for (.{ "/app_data.txt", "/secret.txt" }) |p| {
+        const h = try fs.open(&admin_sess, p, .write, .{ .create = true });
+        _ = try fs.write(&admin_sess, h, 0, "payload");
+        try fs.close(&admin_sess, h);
+    }
+
+    const key = auth.deriveKey("test-key");
+    const tok = try auth.mintToken(&key, .{
+        .interface = .ufsi,
+        .interface_version = 1,
+        .subject = "reader",
+        .scope = "/app_",
+        .rights = auth.Rights.read_only,
+    });
+    const principal = try auth.verifyToken(&key, &tok, .ufsi, 1, 0);
+
+    var sess: dsos.ramfs.SessionState = undefined;
+    fs.initSession(&sess);
+    defer fs.deinitSession(&sess);
+    fs.onAuthenticated(&sess, principal);
+
+    // Allowed read within scope
+    const h = try fs.open(&sess, "/app_data.txt", .read, .{});
+    try fs.close(&sess, h);
+
+    // Denied outside scope
+    try std.testing.expectError(error.PermissionDenied, fs.open(&sess, "/secret.txt", .read, .{}));
+    try std.testing.expectError(error.PermissionDenied, fs.statSession(&sess, "/secret.txt"));
+
+    // Denied write/remove/rename on read-only principal
+    try std.testing.expectError(error.PermissionDenied, fs.open(&sess, "/app_new.txt", .write, .{ .create = true }));
+    try std.testing.expectError(error.PermissionDenied, fs.removeSession(&sess, "/app_data.txt"));
+    try std.testing.expectError(error.PermissionDenied, fs.renameSession(&sess, "/app_data.txt", "/app_other.txt"));
+
+    // LIST filters to authorized scope only
+    var out_buf: [256]u8 = undefined;
+    const enc = try fs.listEncodedSession(&sess, "", &out_buf);
+    const res = try dsos.ufsi.decodeResult(.list, enc);
+    try std.testing.expectEqual(@as(u16, 1), res.list.count);
+    var it = res.list.iterator();
+    try std.testing.expectEqualStrings("/app_data.txt", it.next().?.path);
+}
+
+test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART simulation)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const FakeUart = struct {
+        rx: []const u8,
+        pos: usize = 0,
+        tx: std.ArrayListUnmanaged(u8) = .empty,
+        gpa: std.mem.Allocator,
+
+        fn writeCb(ctx: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.tx.appendSlice(self.gpa, data) catch {};
+        }
+
+        fn tryReadCb(ctx: *anyopaque) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.pos >= self.rx.len) return null;
+            const b = self.rx[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+
+    // Includes typo + backspace (0x7f) and CRLF: "lss\x7f\r\nexit\r\n" -> "ls", "exit"
+    var uart = FakeUart{ .rx = "lss\x7f\r\nexit\r\n", .gpa = gpa };
+    defer uart.tx.deinit(gpa);
+
+    const con = try dsos.uconi_srv.ConsoleService.initFreestanding(gpa, .{
+        .char_device = .{
+            .ctx = &uart,
+            .writeFn = FakeUart.writeCb,
+            .tryReadByteFn = FakeUart.tryReadCb,
+            .echo = true,
+        },
+    });
+    defer con.deinit();
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{ .console = con });
+    defer kern.deinit();
+
+    const dsh_bytes = try readFile(gpa, io, build_options.dsh_wasm_path);
+    defer gpa.free(dsh_bytes);
+    try kern.installModule("/dsh.wasm", dsh_bytes);
+
+    const sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .never,
+        .fuel = 0,
+        .name = "dsh",
+        .module_path = "/dsh.wasm",
+        .grants = &.{
+            .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
+            .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = auth.Rights.all, .scope = "*" },
+        },
+    });
+
+    const wres = try kern.waitService(sid);
+    try std.testing.expectEqual(upi.ServiceState.exited, wres.state);
+    try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "/dsh.wasm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "bye.") != null);
 }

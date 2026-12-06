@@ -8,7 +8,7 @@
 //!     scope — or lacking the required right bit — fails with `PermissionDenied`.
 //!   * Unauthenticated sessions fail with `Unauthenticated`.
 const std = @import("std");
-const Io = std.Io;
+const pal = @import("../../pal/pal.zig");
 const wire = @import("../../protocols/core/wire.zig");
 const auth = @import("../../protocols/core/auth.zig");
 const uci = @import("../../protocols/uci/v1.zig");
@@ -22,15 +22,14 @@ pub const Options = struct {
 };
 
 pub const SessionState = struct {
-    mutex: Io.Mutex = .init,
+    mutex: pal.Mutex = .init,
     principal: ?auth.Principal = null,
 };
 
 pub const KvConfig = struct {
     gpa: std.mem.Allocator,
-    io: Io,
     options: Options,
-    rwlock: Io.RwLock = .init,
+    rwlock: pal.RwLock = .init,
     entries: std.StringHashMapUnmanaged([]u8) = .empty,
     total_bytes: usize = 0,
 
@@ -38,8 +37,13 @@ pub const KvConfig = struct {
     pub const interface_version = uci.version;
     pub const Session = SessionState;
 
-    pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) KvConfig {
-        return .{ .gpa = gpa, .io = io, .options = options };
+    pub fn initFreestanding(gpa: std.mem.Allocator, options: Options) KvConfig {
+        return .{ .gpa = gpa, .options = options };
+    }
+
+    /// Hosted-compatible constructor (ignores unused `io` parameter).
+    pub fn init(gpa: std.mem.Allocator, _: anytype, options: Options) KvConfig {
+        return initFreestanding(gpa, options);
     }
 
     pub fn deinit(self: *KvConfig) void {
@@ -64,8 +68,9 @@ pub const KvConfig = struct {
 
     /// Runtime hook called by `server_rt.Server` (or local host) once a token is verified.
     pub fn onAuthenticated(self: *KvConfig, session: *Session, principal: auth.Principal) void {
-        session.mutex.lockUncancelable(self.io);
-        defer session.mutex.unlock(self.io);
+        _ = self;
+        session.mutex.lock();
+        defer session.mutex.unlock();
         session.principal = principal;
     }
 
@@ -83,14 +88,15 @@ pub const KvConfig = struct {
     /// Administrative helper to seed values directly in host code/tests.
     pub fn seed(self: *KvConfig, key: []const u8, value: []const u8) uci.ImplError!void {
         if (!uci.validKey(key) or value.len > uci.max_value_len) return error.InvalidArgument;
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         try self.putLocked(key, value);
     }
 
     fn requirePrincipal(self: *KvConfig, session: *Session) uci.ImplError!auth.Principal {
-        session.mutex.lockUncancelable(self.io);
-        defer session.mutex.unlock(self.io);
+        _ = self;
+        session.mutex.lock();
+        defer session.mutex.unlock();
         return session.principal orelse error.Unauthenticated;
     }
 
@@ -100,8 +106,8 @@ pub const KvConfig = struct {
         const p = try self.requirePrincipal(session);
         if (!p.allowsKey(key, .read)) return error.PermissionDenied;
 
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
 
         const val = self.entries.get(key) orelse return .{ .exists = false, .len = 0 };
         if (val.len > out.len) return error.ResourceExhausted;
@@ -113,8 +119,8 @@ pub const KvConfig = struct {
         const p = try self.requirePrincipal(session);
         if (!p.allowsKey(key, .write)) return error.PermissionDenied;
 
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         try self.putLocked(key, value);
     }
 
@@ -122,8 +128,8 @@ pub const KvConfig = struct {
         const p = try self.requirePrincipal(session);
         if (!p.allowsKey(key, .delete)) return error.PermissionDenied;
 
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
 
         if (self.entries.fetchRemove(key)) |kv| {
             self.total_bytes -= kv.key.len + kv.value.len;
@@ -138,8 +144,8 @@ pub const KvConfig = struct {
         const p = try self.requirePrincipal(session);
         if (!p.allowsPrefix(prefix, .list)) return error.PermissionDenied;
 
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
 
         var matched: [uci.max_list_keys][]const u8 = undefined;
         var count: usize = 0;

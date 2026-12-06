@@ -622,6 +622,8 @@ test "integration: Kernel manages HTTP server as a supervised daemon service via
 
     const kern = try dsos.kernel.Kernel.init(gpa, io, .{});
     defer kern.deinit();
+    try kern.startBackgroundPump(io);
+    defer kern.stopBackgroundPump();
 
     const http_wasm = try std.Io.Dir.cwd().readFileAlloc(io, build_options.http_server_wasm_path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(http_wasm);

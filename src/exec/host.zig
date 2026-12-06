@@ -11,9 +11,10 @@
 //! * All guest memory accesses are strictly bounds-checked against `guest_mem`.
 //! * Pending operations and log output are explicitly bounded.
 const std = @import("std");
-const Io = std.Io;
+const pal = @import("../pal/pal.zig");
 const wire = @import("../protocols/core/wire.zig");
-const client_rt = @import("../runtime/client.zig");
+const outcome_mod = @import("../protocols/core/outcome.zig");
+const client_rt = if (pal.is_hosted) @import("../runtime/client.zig") else struct {};
 
 pub const host_module_name = "dsos";
 
@@ -50,7 +51,7 @@ pub const PollState = enum(i32) {
     cancelled = 6,
     outcome_unknown = 7,
 
-    pub fn fromClientState(s: client_rt.State) ?PollState {
+    pub fn fromClientState(s: outcome_mod.State) ?PollState {
         return switch (s) {
             .free => null,
             .pending_submission => .pending_submission,
@@ -127,18 +128,23 @@ pub const LocalEndpoint = struct {
     ctx: *anyopaque,
     dispatch_fn: DispatchFn,
     slots: []Slot,
+    /// Heap-allocated response scratch buffer (avoids 64 KiB on kernel stack).
+    scratch: []u8,
     next_seq: u64 = 1,
     done_counter: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, ctx: *anyopaque, dispatch_fn: DispatchFn, max_outstanding: u16) !LocalEndpoint {
         std.debug.assert(max_outstanding > 0);
         const slots = try gpa.alloc(Slot, max_outstanding);
+        errdefer gpa.free(slots);
         @memset(slots, .{});
+        const scratch = try gpa.alloc(u8, wire.max_payload_len);
         return .{
             .gpa = gpa,
             .ctx = ctx,
             .dispatch_fn = dispatch_fn,
             .slots = slots,
+            .scratch = scratch,
         };
     }
 
@@ -147,10 +153,11 @@ pub const LocalEndpoint = struct {
             if (s.payload.len > 0) self.gpa.free(s.payload);
         }
         self.gpa.free(self.slots);
+        self.gpa.free(self.scratch);
         self.* = undefined;
     }
 
-    pub fn submit(self: *LocalEndpoint, opcode: u16, payload: []const u8) client_rt.SubmitError!wire.OperationId {
+    pub fn submit(self: *LocalEndpoint, opcode: u16, payload: []const u8) outcome_mod.SubmitError!wire.OperationId {
         if (payload.len > wire.max_payload_len) return error.PayloadTooLarge;
         const idx = for (self.slots, 0..) |s, i| {
             if (!s.used) break i;
@@ -159,8 +166,7 @@ pub const LocalEndpoint = struct {
         const id: wire.OperationId = (self.next_seq << 16) | idx;
         self.next_seq += 1;
 
-        var out_buf: [wire.max_payload_len]u8 = undefined;
-        const res = self.dispatch_fn(self.ctx, opcode, payload, &out_buf);
+        const res = self.dispatch_fn(self.ctx, opcode, payload, self.scratch);
 
         self.done_counter += 1;
         switch (res) {
@@ -196,9 +202,9 @@ pub const LocalEndpoint = struct {
         };
     }
 
-    pub fn wait(self: *LocalEndpoint, id: wire.OperationId) client_rt.WaitError!client_rt.Outcome {
+    pub fn wait(self: *LocalEndpoint, id: wire.OperationId) outcome_mod.WaitError!outcome_mod.Outcome {
         const slot = self.lookup(id) orelse return error.UnknownOperation;
-        const outcome: client_rt.Outcome = switch (slot.kind) {
+        const outcome: outcome_mod.Outcome = switch (slot.kind) {
             .completed => .{ .completed = .{ .payload = slot.payload } },
             .failed => .{ .failed = .{ .code = slot.error_code, .accepted = true } },
             .outcome_unknown => .outcome_unknown,
@@ -238,7 +244,7 @@ pub const LocalEndpoint = struct {
 
 pub const TryWaitResult = union(enum) {
     pending,
-    ready: client_rt.Outcome,
+    ready: outcome_mod.Outcome,
     err: AbiStatus,
 };
 
@@ -248,21 +254,24 @@ pub const TryWaitAnyResult = union(enum) {
     err: AbiStatus,
 };
 
-/// Asynchronous in-kernel endpoint (used by UTI goroutines/channels/timers and
-/// future in-kernel IPC buses). Allows non-blocking `tryWait` / `tryWaitAny` so
-/// the scheduler can park a fiber instead of blocking an OS thread.
+/// Asynchronous in-kernel endpoint (used by UTI goroutines/channels/timers,
+/// UPI, UConI, and UNI). Allows non-blocking `tryWait` / `tryWaitAny` so the
+/// scheduler can park a fiber without blocking an OS thread.
 pub const AsyncEndpoint = struct {
     ctx: *anyopaque,
     gpa: std.mem.Allocator,
-    submitFn: *const fn (ctx: *anyopaque, opcode: u16, payload: []const u8) client_rt.SubmitError!wire.OperationId,
+    submitFn: *const fn (ctx: *anyopaque, opcode: u16, payload: []const u8) outcome_mod.SubmitError!wire.OperationId,
     pollFn: *const fn (ctx: *anyopaque, id: wire.OperationId) ?PollState,
     tryWaitFn: *const fn (ctx: *anyopaque, id: wire.OperationId) TryWaitResult,
     tryWaitAnyFn: *const fn (ctx: *anyopaque) TryWaitAnyResult,
     abandonFn: *const fn (ctx: *anyopaque, id: wire.OperationId) void,
 };
 
-pub const CapTarget = union(enum) {
+pub const CapTarget = if (pal.is_hosted) union(enum) {
     connection: *client_rt.Connection,
+    local: *LocalEndpoint,
+    async_local: AsyncEndpoint,
+} else union(enum) {
     local: *LocalEndpoint,
     async_local: AsyncEndpoint,
 };
@@ -281,8 +290,8 @@ pub const LogSink = struct {
 pub const HostOptions = struct {
     log_enabled: bool = true,
     log_max_bytes: usize = 64 * 1024,
-    log_writer: ?*Io.Writer = null,
-    /// Optional thread-safe log sink (used by Kernel service manager for live `UPI.LOGS`).
+    log_writer: if (pal.is_hosted) ?*std.Io.Writer else void = if (pal.is_hosted) null else {},
+    /// Optional log sink (used by Kernel service manager for live `UPI.LOGS`).
     log_sink: ?LogSink = null,
 };
 
@@ -358,8 +367,11 @@ pub const Host = struct {
         const req_slice = sliceGuest(guest_mem, req_ptr, req_len) orelse return @intFromEnum(AbiStatus.invalid_memory);
         const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
 
-        const op_res = switch (cap.target) {
+        const op_res = if (comptime pal.is_hosted) switch (cap.target) {
             .connection => |conn| conn.submit(cap.interface, cap.interface_version, @intCast(opcode), req_slice),
+            .local => |loc| loc.submit(@intCast(opcode), req_slice),
+            .async_local => |ae| ae.submitFn(ae.ctx, @intCast(opcode), req_slice),
+        } else switch (cap.target) {
             .local => |loc| loc.submit(@intCast(opcode), req_slice),
             .async_local => |ae| ae.submitFn(ae.ctx, @intCast(opcode), req_slice),
         };
@@ -377,8 +389,11 @@ pub const Host = struct {
     pub fn poll(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const op_id: wire.OperationId = @bitCast(op_id_raw);
-        const st: ?PollState = switch (cap.target) {
+        const st: ?PollState = if (comptime pal.is_hosted) switch (cap.target) {
             .connection => |conn| if (conn.poll(op_id)) |s| PollState.fromClientState(s) else null,
+            .local => |loc| loc.poll(op_id),
+            .async_local => |ae| ae.pollFn(ae.ctx, op_id),
+        } else switch (cap.target) {
             .local => |loc| loc.poll(op_id),
             .async_local => |ae| ae.pollFn(ae.ctx, op_id),
         };
@@ -406,29 +421,40 @@ pub const Host = struct {
         const out_meta = sliceGuest(guest_mem, out_meta_ptr, 12) orelse return .{ .done = @intFromEnum(AbiStatus.invalid_memory) };
         const op_id: wire.OperationId = @bitCast(op_id_raw);
 
-        switch (cap.target) {
-            .async_local => |ae| {
-                return switch (ae.tryWaitFn(ae.ctx, op_id)) {
-                    .pending => .pending,
-                    .err => |st| .{ .done = @intFromEnum(st) },
-                    .ready => |outcome| .{ .done = writeOutcome(ae.gpa, outcome, out_buf, out_meta) },
-                };
-            },
-            .local => |loc| {
-                const outcome = loc.wait(op_id) catch |err| return .{ .done = @intFromEnum(switch (err) {
-                    error.Timeout => AbiStatus.timeout,
-                    error.Canceled => AbiStatus.canceled,
-                    error.UnknownOperation => AbiStatus.unknown_operation,
-                }) };
-                return .{ .done = writeOutcome(loc.gpa, outcome, out_buf, out_meta) };
-            },
-            .connection => |conn| {
-                const st = conn.poll(op_id) orelse return .{ .done = @intFromEnum(AbiStatus.unknown_operation) };
-                if (!st.isTerminal()) return .pending;
-                const outcome = conn.wait(op_id, .none) catch return .{ .done = @intFromEnum(AbiStatus.unknown_operation) };
-                return .{ .done = writeOutcome(conn.gpa, outcome, out_buf, out_meta) };
-            },
+        if (comptime pal.is_hosted) {
+            switch (cap.target) {
+                .connection => |conn| {
+                    const st = conn.poll(op_id) orelse return .{ .done = @intFromEnum(AbiStatus.unknown_operation) };
+                    if (!st.isTerminal()) return .pending;
+                    const outcome = conn.wait(op_id, .none) catch return .{ .done = @intFromEnum(AbiStatus.unknown_operation) };
+                    return .{ .done = writeOutcome(conn.gpa, outcome, out_buf, out_meta) };
+                },
+                .async_local => |ae| return tryWaitAsyncLocal(ae, op_id, out_buf, out_meta),
+                .local => |loc| return tryWaitLocal(loc, op_id, out_buf, out_meta),
+            }
+        } else {
+            switch (cap.target) {
+                .async_local => |ae| return tryWaitAsyncLocal(ae, op_id, out_buf, out_meta),
+                .local => |loc| return tryWaitLocal(loc, op_id, out_buf, out_meta),
+            }
         }
+    }
+
+    fn tryWaitAsyncLocal(ae: AsyncEndpoint, op_id: wire.OperationId, out_buf: []u8, out_meta: []u8) NonBlockingStatus {
+        return switch (ae.tryWaitFn(ae.ctx, op_id)) {
+            .pending => .pending,
+            .err => |st| .{ .done = @intFromEnum(st) },
+            .ready => |outcome| .{ .done = writeOutcome(ae.gpa, outcome, out_buf, out_meta) },
+        };
+    }
+
+    fn tryWaitLocal(loc: *LocalEndpoint, op_id: wire.OperationId, out_buf: []u8, out_meta: []u8) NonBlockingStatus {
+        const outcome = loc.wait(op_id) catch |err| return .{ .done = @intFromEnum(switch (err) {
+            error.Timeout => AbiStatus.timeout,
+            error.Canceled => AbiStatus.canceled,
+            error.UnknownOperation => AbiStatus.unknown_operation,
+        }) };
+        return .{ .done = writeOutcome(loc.gpa, outcome, out_buf, out_meta) };
     }
 
     /// Non-blocking waitAny check for resumable fibers under a scheduler.
@@ -436,36 +462,47 @@ pub const Host = struct {
         const cap = self.getCap(cap_id) orelse return .{ .done = @intFromEnum(AbiStatus.invalid_cap) };
         const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return .{ .done = @intFromEnum(AbiStatus.invalid_memory) };
 
-        switch (cap.target) {
-            .async_local => |ae| {
-                return switch (ae.tryWaitAnyFn(ae.ctx)) {
-                    .pending => .pending,
-                    .err => |st| .{ .done = @intFromEnum(st) },
-                    .ready => |op_id| blk: {
-                        std.mem.writeInt(u64, out_id[0..8], op_id, .little);
-                        break :blk .{ .done = @intFromEnum(AbiStatus.ok) };
-                    },
-                };
-            },
-            .local => |loc| {
-                const op_id = loc.waitAny() catch return .{ .done = @intFromEnum(AbiStatus.no_operations) };
-                std.mem.writeInt(u64, out_id[0..8], op_id, .little);
-                return .{ .done = @intFromEnum(AbiStatus.ok) };
-            },
-            .connection => |conn| {
-                const op_id = conn.waitAny(.{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| return switch (err) {
-                    error.Timeout => .pending,
-                    error.NoOperations => .{ .done = @intFromEnum(AbiStatus.no_operations) },
-                    error.Canceled => .{ .done = @intFromEnum(AbiStatus.canceled) },
-                    error.UnknownOperation => .{ .done = @intFromEnum(AbiStatus.unknown_operation) },
-                };
-                std.mem.writeInt(u64, out_id[0..8], op_id, .little);
-                return .{ .done = @intFromEnum(AbiStatus.ok) };
-            },
+        if (comptime pal.is_hosted) {
+            switch (cap.target) {
+                .connection => |conn| {
+                    const op_id = conn.waitAny(.{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| return switch (err) {
+                        error.Timeout => .pending,
+                        error.NoOperations => .{ .done = @intFromEnum(AbiStatus.no_operations) },
+                        error.Canceled => .{ .done = @intFromEnum(AbiStatus.canceled) },
+                        error.UnknownOperation => .{ .done = @intFromEnum(AbiStatus.unknown_operation) },
+                    };
+                    std.mem.writeInt(u64, out_id[0..8], op_id, .little);
+                    return .{ .done = @intFromEnum(AbiStatus.ok) };
+                },
+                .async_local => |ae| return tryWaitAnyAsyncLocal(ae, out_id),
+                .local => |loc| return tryWaitAnyLocal(loc, out_id),
+            }
+        } else {
+            switch (cap.target) {
+                .async_local => |ae| return tryWaitAnyAsyncLocal(ae, out_id),
+                .local => |loc| return tryWaitAnyLocal(loc, out_id),
+            }
         }
     }
 
-    fn writeOutcome(payload_gpa: std.mem.Allocator, outcome: client_rt.Outcome, out_buf: []u8, out_meta: []u8) i32 {
+    fn tryWaitAnyAsyncLocal(ae: AsyncEndpoint, out_id: []u8) NonBlockingStatus {
+        return switch (ae.tryWaitAnyFn(ae.ctx)) {
+            .pending => .pending,
+            .err => |st| .{ .done = @intFromEnum(st) },
+            .ready => |op_id| blk: {
+                std.mem.writeInt(u64, out_id[0..8], op_id, .little);
+                break :blk .{ .done = @intFromEnum(AbiStatus.ok) };
+            },
+        };
+    }
+
+    fn tryWaitAnyLocal(loc: *LocalEndpoint, out_id: []u8) NonBlockingStatus {
+        const op_id = loc.waitAny() catch return .{ .done = @intFromEnum(AbiStatus.no_operations) };
+        std.mem.writeInt(u64, out_id[0..8], op_id, .little);
+        return .{ .done = @intFromEnum(AbiStatus.ok) };
+    }
+
+    fn writeOutcome(payload_gpa: std.mem.Allocator, outcome: outcome_mod.Outcome, out_buf: []u8, out_meta: []u8) i32 {
         switch (outcome) {
             .completed => |c| {
                 defer c.deinit(payload_gpa);
@@ -490,10 +527,6 @@ pub const Host = struct {
     }
 
     /// `dsos.wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: i32, out_buf_cap: i32, out_meta_ptr: i32) -> i32`
-    /// Writes 12 bytes to `out_meta_ptr`:
-    ///   [0..4]  u32 OutcomeKind (0=completed, 1=failed, 2=outcome_unknown)
-    ///   [4..8]  u32 payload_len (if completed) OR ErrorCode (if failed) OR 0
-    ///   [8..12] u32 accepted flag (1 if failed after acceptance, else 0)
     pub fn wait(
         self: *Host,
         guest_mem: []u8,
@@ -509,60 +542,83 @@ pub const Host = struct {
         const out_meta = sliceGuest(guest_mem, out_meta_ptr, 12) orelse return @intFromEnum(AbiStatus.invalid_memory);
         const op_id: wire.OperationId = @bitCast(op_id_raw);
 
-        const timeout: Io.Timeout = if (timeout_ms < 0)
-            .none
-        else
-            .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
+        if (comptime pal.is_hosted) {
+            const timeout: std.Io.Timeout = if (timeout_ms < 0)
+                .none
+            else
+                .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
 
-        switch (cap.target) {
-            .connection => |conn| {
-                const outcome = conn.wait(op_id, timeout) catch |err| return @intFromEnum(switch (err) {
-                    error.Timeout => AbiStatus.timeout,
-                    error.Canceled => AbiStatus.canceled,
-                    error.UnknownOperation => AbiStatus.unknown_operation,
-                });
-                return writeOutcome(conn.gpa, outcome, out_buf, out_meta);
-            },
-            .local => |loc| {
-                const outcome = loc.wait(op_id) catch |err| return @intFromEnum(switch (err) {
-                    error.Timeout => AbiStatus.timeout,
-                    error.Canceled => AbiStatus.canceled,
-                    error.UnknownOperation => AbiStatus.unknown_operation,
-                });
-                return writeOutcome(loc.gpa, outcome, out_buf, out_meta);
-            },
-            .async_local => |ae| {
-                return switch (ae.tryWaitFn(ae.ctx, op_id)) {
-                    .pending => @intFromEnum(AbiStatus.timeout),
-                    .err => |st| @intFromEnum(st),
-                    .ready => |outcome| writeOutcome(ae.gpa, outcome, out_buf, out_meta),
-                };
-            },
+            switch (cap.target) {
+                .connection => |conn| {
+                    const outcome = conn.wait(op_id, timeout) catch |err| return @intFromEnum(switch (err) {
+                        error.Timeout => AbiStatus.timeout,
+                        error.Canceled => AbiStatus.canceled,
+                        error.UnknownOperation => AbiStatus.unknown_operation,
+                    });
+                    return writeOutcome(conn.gpa, outcome, out_buf, out_meta);
+                },
+                .local => |loc| return waitLocal(loc, op_id, out_buf, out_meta),
+                .async_local => |ae| return waitAsyncLocal(ae, op_id, out_buf, out_meta),
+            }
+        } else {
+            switch (cap.target) {
+                .local => |loc| return waitLocal(loc, op_id, out_buf, out_meta),
+                .async_local => |ae| return waitAsyncLocal(ae, op_id, out_buf, out_meta),
+            }
         }
+    }
+
+    fn waitLocal(loc: *LocalEndpoint, op_id: wire.OperationId, out_buf: []u8, out_meta: []u8) i32 {
+        const outcome = loc.wait(op_id) catch |err| return @intFromEnum(switch (err) {
+            error.Timeout => AbiStatus.timeout,
+            error.Canceled => AbiStatus.canceled,
+            error.UnknownOperation => AbiStatus.unknown_operation,
+        });
+        return writeOutcome(loc.gpa, outcome, out_buf, out_meta);
+    }
+
+    fn waitAsyncLocal(ae: AsyncEndpoint, op_id: wire.OperationId, out_buf: []u8, out_meta: []u8) i32 {
+        return switch (ae.tryWaitFn(ae.ctx, op_id)) {
+            .pending => @intFromEnum(AbiStatus.timeout),
+            .err => |st| @intFromEnum(st),
+            .ready => |outcome| writeOutcome(ae.gpa, outcome, out_buf, out_meta),
+        };
     }
 
     /// `dsos.wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) -> i32`
     pub fn waitAny(self: *Host, guest_mem: []u8, cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
-        const timeout: Io.Timeout = if (timeout_ms < 0)
-            .none
-        else
-            .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
 
-        const op_id = switch (cap.target) {
-            .connection => |conn| conn.waitAny(timeout) catch |err| return @intFromEnum(switch (err) {
-                error.Timeout => AbiStatus.timeout,
-                error.Canceled => AbiStatus.canceled,
-                error.UnknownOperation => AbiStatus.unknown_operation,
-                error.NoOperations => AbiStatus.no_operations,
-            }),
-            .local => |loc| loc.waitAny() catch return @intFromEnum(AbiStatus.no_operations),
-            .async_local => |ae| switch (ae.tryWaitAnyFn(ae.ctx)) {
-                .pending => return @intFromEnum(AbiStatus.timeout),
-                .err => |st| return @intFromEnum(st),
-                .ready => |id| id,
-            },
+        const op_id = if (comptime pal.is_hosted) blk: {
+            const timeout: std.Io.Timeout = if (timeout_ms < 0)
+                .none
+            else
+                .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
+
+            break :blk switch (cap.target) {
+                .connection => |conn| conn.waitAny(timeout) catch |err| return @intFromEnum(switch (err) {
+                    error.Timeout => AbiStatus.timeout,
+                    error.Canceled => AbiStatus.canceled,
+                    error.UnknownOperation => AbiStatus.unknown_operation,
+                    error.NoOperations => AbiStatus.no_operations,
+                }),
+                .local => |loc| loc.waitAny() catch return @intFromEnum(AbiStatus.no_operations),
+                .async_local => |ae| switch (ae.tryWaitAnyFn(ae.ctx)) {
+                    .pending => return @intFromEnum(AbiStatus.timeout),
+                    .err => |st| return @intFromEnum(st),
+                    .ready => |id| id,
+                },
+            };
+        } else blk: {
+            break :blk switch (cap.target) {
+                .local => |loc| loc.waitAny() catch return @intFromEnum(AbiStatus.no_operations),
+                .async_local => |ae| switch (ae.tryWaitAnyFn(ae.ctx)) {
+                    .pending => return @intFromEnum(AbiStatus.timeout),
+                    .err => |st| return @intFromEnum(st),
+                    .ready => |id| id,
+                },
+            };
         };
 
         std.mem.writeInt(u64, out_id[0..8], op_id, .little);
@@ -573,10 +629,17 @@ pub const Host = struct {
     pub fn abandon(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const op_id: wire.OperationId = @bitCast(op_id_raw);
-        switch (cap.target) {
-            .connection => |conn| conn.abandon(op_id),
-            .local => |loc| loc.abandon(op_id),
-            .async_local => |ae| ae.abandonFn(ae.ctx, op_id),
+        if (comptime pal.is_hosted) {
+            switch (cap.target) {
+                .connection => |conn| conn.abandon(op_id),
+                .local => |loc| loc.abandon(op_id),
+                .async_local => |ae| ae.abandonFn(ae.ctx, op_id),
+            }
+        } else {
+            switch (cap.target) {
+                .local => |loc| loc.abandon(op_id),
+                .async_local => |ae| ae.abandonFn(ae.ctx, op_id),
+            }
         }
         return @intFromEnum(AbiStatus.ok);
     }
@@ -588,10 +651,12 @@ pub const Host = struct {
         if (self.options.log_sink) |sink| {
             sink.writeFn(sink.ctx, msg);
         }
-        if (self.options.log_writer) |w| {
-            w.writeAll(msg) catch {};
-            w.writeByte('\n') catch {};
-            w.flush() catch {};
+        if (comptime pal.is_hosted) {
+            if (self.options.log_writer) |w| {
+                w.writeAll(msg) catch {};
+                w.writeByte('\n') catch {};
+                w.flush() catch {};
+            }
         }
         if (self.log_buf.items.len + msg.len + 1 <= self.options.log_max_bytes) {
             self.log_buf.appendSlice(self.gpa, msg) catch {};

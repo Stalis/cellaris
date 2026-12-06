@@ -1,5 +1,7 @@
 //! Unified root module for the DSOS protocol prototype library.
+pub const pal = @import("pal/pal.zig");
 pub const wire = @import("protocols/core/wire.zig");
+pub const outcome = @import("protocols/core/outcome.zig");
 pub const auth = @import("protocols/core/auth.zig");
 pub const ufsi = @import("protocols/ufsi/v1.zig");
 pub const uti = @import("protocols/uti/v1.zig");
@@ -21,6 +23,8 @@ pub const uci_client = @import("clients/uci/client.zig");
 pub const exec_host = @import("exec/host.zig");
 pub const scheduler = @import("exec/scheduler.zig");
 pub const wasm = @import("exec/wasm/wasm.zig");
+pub const quota = @import("kernel/quota.zig");
+pub const initrd = @import("kernel/initrd.zig");
 pub const kernel = @import("kernel/kernel.zig");
 
 test {

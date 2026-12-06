@@ -14,10 +14,10 @@
 //!     goroutines are permanently asleep.
 //!   * Exposes UTI v1 strictly through the standard `"dsos"` Host ABI (`AsyncEndpoint`).
 const std = @import("std");
-const Io = std.Io;
+const pal = @import("../pal/pal.zig");
 const wire = @import("../protocols/core/wire.zig");
+const outcome_mod = @import("../protocols/core/outcome.zig");
 const uti = @import("../protocols/uti/v1.zig");
-const client_rt = @import("../runtime/client.zig");
 const dsos_host = @import("host.zig");
 const wasm_mod = @import("wasm/module.zig");
 const wasm_vm = @import("wasm/vm.zig");
@@ -30,11 +30,23 @@ pub const SchedulerOptions = struct {
     max_pending_ops: u16 = 512,
     /// When true (default), `SLEEP` advances a deterministic virtual clock when
     /// no goroutines are runnable (zero flakiness, ready for bare-metal tests).
-    /// Set false + pass `io` to use real wall-clock sleeps.
+    /// Set false + pass `clock` (or hosted `io`) to use real wall-clock sleeps.
     virtual_clock: bool = true,
-    io: ?Io = null,
+    clock: ?pal.Clock = null,
+    io: if (pal.is_hosted) ?std.Io else void = if (pal.is_hosted) null else {},
     /// Optional cooperative/preemptive stop signal set by the kernel on `UPI.STOP`.
     stop_flag: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const StepResult = union(enum) {
+    /// One goroutine quantum executed (or timers/waiters made progress).
+    progressed,
+    /// No runnable goroutines right now, but a timer will fire after `ms`.
+    idle_timer_ms: u64,
+    /// No runnable goroutines right now; waiting on external capability (UConI, UPI, UNI).
+    idle_external,
+    /// Main goroutine (`_start`) exited cleanly.
+    exited: RunStats,
 };
 
 pub const RunStats = struct {
@@ -219,8 +231,9 @@ pub const Scheduler = struct {
         };
     }
 
-    /// Runs `_start` as goroutine 1 (`main`) until it exits, traps, or deadlocks.
-    pub fn runStart(self: *Scheduler) ScheduleError!RunStats {
+    /// Initializes goroutine 1 (`_start`) without blocking. Use `stepOnce()` to
+    /// drive the scheduler incrementally (used by the unified single-loop Kernel).
+    pub fn startMain(self: *Scheduler) ScheduleError!void {
         const start_idx = self.inst.mod.findExport("_start", .func) orelse return error.ExportNotFound;
         const ft = self.inst.mod.funcType(start_idx) orelse return error.ExportNotFound;
         if (ft.params.len != 0 or ft.results.len > 1) return error.InvalidArguments;
@@ -233,95 +246,135 @@ pub const Scheduler = struct {
         });
         self.goroutines_spawned = 1;
         try self.run_queue.append(self.gpa, 1);
+    }
 
+    fn currentNowMs(self: *const Scheduler) u64 {
+        if (!self.options.virtual_clock) {
+            if (self.options.clock) |clk| return clk.nowMs();
+        }
+        return self.virtual_now_ms;
+    }
+
+    /// Executes at most ONE goroutine fuel quantum (non-blocking).
+    pub fn stepOnce(self: *Scheduler) ScheduleError!StepResult {
+        if (self.options.stop_flag) |flag| {
+            if (flag.load(.acquire)) return error.Stopped;
+        }
+        self.fireDueTimers();
+        try self.wakeBlockedGoroutines();
+
+        if (self.goroutines.items.len == 0) return error.Deadlock;
+        const main_g = &self.goroutines.items[0];
+        if (main_g.state == .exited) {
+            return .{ .exited = .{
+                .exit_code = @truncate(main_g.exit_value),
+                .instructions_executed = self.inst.instructions_executed,
+                .fuel_remaining = self.inst.fuel_remaining orelse 0,
+                .goroutines_spawned = self.goroutines_spawned,
+                .context_switches = self.context_switches,
+            } };
+        }
+
+        if (self.run_queue.items.len == 0) {
+            if (self.earliestTimer()) |wake_ms| {
+                const now = self.currentNowMs();
+                const has_real_sleeper = self.options.clock != null or
+                    (if (comptime pal.is_hosted) self.options.io != null else false);
+                if (self.options.virtual_clock or !has_real_sleeper) {
+                    if (wake_ms > self.virtual_now_ms) self.virtual_now_ms = wake_ms;
+                    self.fireDueTimers();
+                    try self.wakeBlockedGoroutines();
+                    return .progressed;
+                }
+                const wait_ms = if (wake_ms > now) wake_ms - now else 0;
+                if (wait_ms == 0) {
+                    self.fireDueTimers();
+                    try self.wakeBlockedGoroutines();
+                    return .progressed;
+                }
+                return .{ .idle_timer_ms = wait_ms };
+            }
+
+            if (self.hasExternalBlockedWaiter()) {
+                return .idle_external;
+            }
+
+            // All goroutines are permanently asleep -> Go-style deadlock detection!
+            return error.Deadlock;
+        }
+
+        const gid = self.run_queue.orderedRemove(0);
+        const g_idx = self.findGoroutineIndex(gid) orelse return .progressed;
+        if (self.goroutines.items[g_idx].state != .runnable) return .progressed;
+
+        self.current_gid = gid;
+        self.context_switches += 1;
+
+        var fiber = self.goroutines.items[g_idx].fiber;
+        self.goroutines.items[g_idx].fiber = .{};
+
+        const step_res = self.inst.step(&fiber, self.options.quantum, false);
+        self.goroutines.items[g_idx].fiber = fiber;
+        self.current_gid = 0;
+
+        const outcome = step_res catch |err| {
+            self.goroutines.items[g_idx].state = .trapped;
+            if (gid == 1) return err;
+            return error.GoroutineTrapped;
+        };
+
+        switch (outcome) {
+            .yielded => {
+                self.goroutines.items[g_idx].state = .runnable;
+                try self.run_queue.append(self.gpa, gid);
+            },
+            .blocked => |blk| {
+                self.goroutines.items[g_idx].state = .blocked;
+                self.goroutines.items[g_idx].blocked = blk;
+                // If this was a cooperative UTI.YIELD, complete it immediately
+                // AFTER parking so other runnable goroutines run first!
+                if (blk == .wait and blk.wait.cap_id == self.uti_cap_id) {
+                    const op_id: wire.OperationId = @bitCast(blk.wait.op_id);
+                    if (self.lookupOp(op_id)) |slot| {
+                        if (slot.is_yield and slot.state == .pending) {
+                            self.completeOp(slot, &.{});
+                        }
+                    }
+                }
+            },
+            .exited => |exit_val| {
+                self.onGoroutineExited(g_idx, exit_val);
+            },
+        }
+        return .progressed;
+    }
+
+    /// Runs `_start` as goroutine 1 (`main`) until it exits, traps, or deadlocks.
+    pub fn runStart(self: *Scheduler) ScheduleError!RunStats {
+        try self.startMain();
         while (true) {
-            if (self.options.stop_flag) |flag| {
-                if (flag.load(.acquire)) return error.Stopped;
-            }
-            self.fireDueTimers();
-            try self.wakeBlockedGoroutines();
-
-            const main_g = &self.goroutines.items[0];
-            if (main_g.state == .exited) {
-                return .{
-                    .exit_code = @truncate(main_g.exit_value),
-                    .instructions_executed = self.inst.instructions_executed,
-                    .fuel_remaining = self.inst.fuel_remaining orelse 0,
-                    .goroutines_spawned = self.goroutines_spawned,
-                    .context_switches = self.context_switches,
-                };
-            }
-
-            if (self.run_queue.items.len == 0) {
-                // Check if any timers can wake a goroutine
-                if (self.earliestTimer()) |wake_ms| {
-                    if (self.options.virtual_clock or self.options.io == null) {
-                        if (wake_ms > self.virtual_now_ms) self.virtual_now_ms = wake_ms;
-                    } else {
-                        const wait_ms = if (wake_ms > self.virtual_now_ms) wake_ms - self.virtual_now_ms else 1;
-                        Io.sleep(self.options.io.?, Io.Duration.fromMilliseconds(@intCast(wait_ms)), .awake) catch {};
-                        self.virtual_now_ms += wait_ms;
-                    }
-                    continue;
-                }
-
-                // Check if any goroutine is waiting on a remote network/IPC connection
-                if (self.hasExternalBlockedWaiter()) {
-                    if (self.options.io) |io| {
-                        Io.sleep(io, Io.Duration.fromMilliseconds(1), .awake) catch {};
-                    }
-                    continue;
-                }
-
-                // All goroutines are permanently asleep -> Go-style deadlock detection!
-                return error.Deadlock;
-            }
-
-            const gid = self.run_queue.orderedRemove(0);
-            const g_idx = self.findGoroutineIndex(gid) orelse continue;
-            if (self.goroutines.items[g_idx].state != .runnable) continue;
-
-            self.current_gid = gid;
-            self.context_switches += 1;
-
-            // Step goroutine for one fuel quantum.
-            // Note: `step` may call `UTI.SPAWN` which appends to `self.goroutines`
-            // and could reallocate `self.goroutines.items`! Therefore we pass
-            // a moved local copy of `fiber` or re-fetch by `g_idx` after `step`!
-            var fiber = self.goroutines.items[g_idx].fiber;
-            self.goroutines.items[g_idx].fiber = .{};
-
-            const step_res = self.inst.step(&fiber, self.options.quantum, false);
-            self.goroutines.items[g_idx].fiber = fiber;
-            self.current_gid = 0;
-
-            const outcome = step_res catch |err| {
-                self.goroutines.items[g_idx].state = .trapped;
-                if (gid == 1) return err;
-                return error.GoroutineTrapped;
-            };
-
-            switch (outcome) {
-                .yielded => {
-                    self.goroutines.items[g_idx].state = .runnable;
-                    try self.run_queue.append(self.gpa, gid);
-                },
-                .blocked => |blk| {
-                    self.goroutines.items[g_idx].state = .blocked;
-                    self.goroutines.items[g_idx].blocked = blk;
-                    // If this was a cooperative UTI.YIELD, complete it immediately
-                    // AFTER parking so other runnable goroutines run first!
-                    if (blk == .wait and blk.wait.cap_id == self.uti_cap_id) {
-                        const op_id: wire.OperationId = @bitCast(blk.wait.op_id);
-                        if (self.lookupOp(op_id)) |slot| {
-                            if (slot.is_yield and slot.state == .pending) {
-                                self.completeOp(slot, &.{});
-                            }
+            switch (try self.stepOnce()) {
+                .progressed => {},
+                .exited => |stats| return stats,
+                .idle_timer_ms => |wait_ms| {
+                    if (self.options.clock) |clk| {
+                        clk.idleWait(wait_ms);
+                    } else if (comptime pal.is_hosted) {
+                        if (self.options.io) |io| {
+                            const sleep_ms = if (wait_ms == 0) 1 else wait_ms;
+                            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@intCast(sleep_ms)), .awake) catch {};
+                            self.virtual_now_ms += sleep_ms;
                         }
                     }
                 },
-                .exited => |exit_val| {
-                    self.onGoroutineExited(g_idx, exit_val);
+                .idle_external => {
+                    if (self.options.clock) |clk| {
+                        clk.idleWait(1);
+                    } else if (comptime pal.is_hosted) {
+                        if (self.options.io) |io| {
+                            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+                        }
+                    }
                 },
             }
         }
@@ -369,10 +422,11 @@ pub const Scheduler = struct {
     }
 
     fn fireDueTimers(self: *Scheduler) void {
+        const now = self.currentNowMs();
         var i: usize = 0;
         while (i < self.timers.items.len) {
             const t = self.timers.items[i];
-            if (t.wake_at_ms <= self.virtual_now_ms) {
+            if (t.wake_at_ms <= now) {
                 _ = self.timers.swapRemove(i);
                 if (self.lookupOp(t.op_id)) |slot| {
                     if (slot.state == .pending) self.completeOp(slot, &.{});
@@ -421,7 +475,7 @@ pub const Scheduler = struct {
     // UTI AsyncEndpoint callbacks
     // -------------------------------------------------------------------------
 
-    fn submitCallback(ctx: *anyopaque, opcode: u16, payload: []const u8) client_rt.SubmitError!wire.OperationId {
+    fn submitCallback(ctx: *anyopaque, opcode: u16, payload: []const u8) outcome_mod.SubmitError!wire.OperationId {
         const self: *Scheduler = @ptrCast(@alignCast(ctx));
         return self.handleSubmit(opcode, payload);
     }
@@ -444,13 +498,13 @@ pub const Scheduler = struct {
         switch (slot.state) {
             .pending => return .pending,
             .completed => {
-                const outcome: client_rt.Outcome = .{ .completed = .{ .payload = slot.payload } };
+                const outcome: outcome_mod.Outcome = .{ .completed = .{ .payload = slot.payload } };
                 slot.payload = &.{};
                 slot.* = .{};
                 return .{ .ready = outcome };
             },
             .failed => {
-                const outcome: client_rt.Outcome = .{ .failed = .{ .code = slot.code, .accepted = true } };
+                const outcome: outcome_mod.Outcome = .{ .failed = .{ .code = slot.code, .accepted = true } };
                 slot.* = .{};
                 return .{ .ready = outcome };
             },
@@ -487,7 +541,7 @@ pub const Scheduler = struct {
     // UTI Operation Handlers
     // -------------------------------------------------------------------------
 
-    fn allocOp(self: *Scheduler) client_rt.SubmitError!*OpSlot {
+    fn allocOp(self: *Scheduler) outcome_mod.SubmitError!*OpSlot {
         const idx = for (self.ops, 0..) |s, i| {
             if (s.state == .free) break i;
         } else return error.TooManyOutstanding;
@@ -526,7 +580,7 @@ pub const Scheduler = struct {
         slot.done_seq = self.done_counter;
     }
 
-    fn handleSubmit(self: *Scheduler, opcode: u16, payload: []const u8) client_rt.SubmitError!wire.OperationId {
+    fn handleSubmit(self: *Scheduler, opcode: u16, payload: []const u8) outcome_mod.SubmitError!wire.OperationId {
         if (payload.len > wire.max_payload_len) return error.PayloadTooLarge;
         const slot = try self.allocOp();
         const op_id = slot.id;
@@ -606,7 +660,7 @@ pub const Scheduler = struct {
                 if (r.duration_ms == 0) {
                     slot.is_yield = true;
                 } else {
-                    const wake_at = self.virtual_now_ms +| r.duration_ms;
+                    const wake_at = self.currentNowMs() +| r.duration_ms;
                     self.timers.append(self.gpa, .{ .op_id = op_id, .wake_at_ms = wake_at }) catch {
                         self.failOp(slot, .resource_exhausted);
                         return op_id;

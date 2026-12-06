@@ -374,21 +374,34 @@ pub fn dispatch(
     out: []u8,
 ) wire.DispatchResult {
     const req = decodeRequest(opcode, payload) catch |err| return .{ .failure = errorCode(err) };
-    var read_buf: [max_io_len]u8 = undefined;
-    const res: ImplError!Result = switch (req) {
-        .open => |r| if (impl.open(session, r.path, r.mode, r.flags)) |h| .{ .open = h } else |e| e,
-        .read => |r| if (impl.read(session, r.handle, r.offset, read_buf[0..r.length])) |rr|
-            .{ .read = .{ .data = read_buf[0..rr.len], .eof = rr.eof } }
-        else |e| e,
-        .write => |r| if (impl.write(session, r.handle, r.offset, r.data)) |n| .{ .write = n } else |e| e,
-        .close => |r| if (impl.close(session, r.handle)) |_| .close else |e| e,
-        .stat => |r| .{ .stat = impl.stat(r.path) },
+    switch (req) {
+        .read => |r| {
+            // Read directly into `out[6..]` to avoid a 32 KiB stack buffer.
+            // READ completion header: eof (u8) | kind (u8) | len (u32) = 6 bytes.
+            if (out.len < 6 + r.length) return .{ .failure = .resource_exhausted };
+            const rr = impl.read(session, r.handle, r.offset, out[6..][0..r.length]) catch |err|
+                return .{ .failure = implErrorCode(err) };
+            out[0] = @intFromBool(rr.eof);
+            out[1] = @intFromEnum(DataRefKind.inline_bytes);
+            std.mem.writeInt(u32, out[2..6], @intCast(rr.len), .little);
+            return .{ .completion = out[0 .. 6 + rr.len] };
+        },
         .list => |r| {
-            const bytes = impl.listEncoded(r.prefix, out) catch |err| return .{ .failure = implErrorCode(err) };
+            const bytes = impl.listEncodedSession(session, r.prefix, out) catch |err|
+                return .{ .failure = implErrorCode(err) };
             return .{ .completion = bytes };
         },
-        .remove => |r| if (impl.remove(r.path)) |_| .remove else |e| e,
-        .rename => |r| if (impl.rename(r.old_path, r.new_path)) |_| .rename else |e| e,
+        else => {},
+    }
+
+    const res: ImplError!Result = switch (req) {
+        .open => |r| if (impl.open(session, r.path, r.mode, r.flags)) |h| .{ .open = h } else |e| e,
+        .write => |r| if (impl.write(session, r.handle, r.offset, r.data)) |n| .{ .write = n } else |e| e,
+        .close => |r| if (impl.close(session, r.handle)) |_| .close else |e| e,
+        .stat => |r| if (impl.statSession(session, r.path)) |st| .{ .stat = st } else |e| e,
+        .remove => |r| if (impl.removeSession(session, r.path)) |_| .remove else |e| e,
+        .rename => |r| if (impl.renameSession(session, r.old_path, r.new_path)) |_| .rename else |e| e,
+        .read, .list => unreachable,
     };
     const ok = res catch |err| return .{ .failure = implErrorCode(err) };
     const bytes = encodeResult(ok, out) catch return .{ .failure = .internal_error };

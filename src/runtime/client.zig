@@ -17,51 +17,14 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const wire = @import("../protocols/core/wire.zig");
+const outcome_mod = @import("../protocols/core/outcome.zig");
 const auth = @import("../protocols/core/auth.zig");
 const transport = @import("../transports/transport.zig");
 const log = std.log.scoped(.dsos_client);
 
-pub const State = enum {
-    free,
-    /// Slot reserved, frame being written to the transport.
-    pending_submission,
-    /// Frame handed to the transport; no ACCEPTED yet.
-    submitted,
-    /// Provider queued the operation for execution.
-    accepted,
-    completed,
-    failed,
-    /// Caller abandoned the operation locally. NOT a rollback: the provider
-    /// may still execute it; the result is discarded on arrival.
-    cancelled,
-    /// Transport broke after the request may have reached the provider.
-    /// The operation may or may not have been executed.
-    outcome_unknown,
-
-    pub fn isTerminal(s: State) bool {
-        return switch (s) {
-            .completed, .failed, .outcome_unknown => true,
-            else => false,
-        };
-    }
-};
-
-pub const Completion = struct {
-    /// Owned; free with `deinit` using the connection's allocator.
-    payload: []u8,
-
-    pub fn deinit(c: Completion, gpa: std.mem.Allocator) void {
-        gpa.free(c.payload);
-    }
-};
-
-pub const Outcome = union(enum) {
-    completed: Completion,
-    /// `accepted == false` means the provider rejected the request before
-    /// execution (safe to resubmit); `true` means it executed and failed.
-    failed: struct { code: wire.ErrorCode, accepted: bool },
-    outcome_unknown,
-};
+pub const State = outcome_mod.State;
+pub const Completion = outcome_mod.Completion;
+pub const Outcome = outcome_mod.Outcome;
 
 pub const Options = struct {
     max_outstanding: u16 = 64,
@@ -69,8 +32,8 @@ pub const Options = struct {
     local_endpoint: wire.EndpointId = 0,
 };
 
-pub const SubmitError = error{ Disconnected, TooManyOutstanding, PayloadTooLarge };
-pub const WaitError = error{ Timeout, Canceled, UnknownOperation };
+pub const SubmitError = outcome_mod.SubmitError;
+pub const WaitError = outcome_mod.WaitError;
 
 const Slot = struct {
     state: State = .free,
