@@ -173,12 +173,23 @@ pub const Instance = struct {
             @memset(inst.memory.items, 0);
         }
 
-        // Initialize globals and detect __stack_pointer (first mutable i32 global)
+        // Initialize globals and detect LLVM/Clang/Zig `__stack_pointer`:
+        // either explicitly exported as "__stack_pointer", or global 0 when it is a
+        // mutable i32 initialized to a non-zero 16-byte-aligned address >= 4096.
+        // Compilers without a shadow stack (e.g. AssemblyScript) leave sp_global_idx = null.
+        const exported_sp = mod.findExport("__stack_pointer", .global);
         inst.globals = try gpa.alloc(Value, mod.globals.len);
         for (mod.globals, 0..) |g, i| {
             inst.globals[i] = evalConst(&inst, g.init);
-            if (inst.sp_global_idx == null and g.mutable and g.val_type == .i32) {
-                inst.sp_global_idx = @intCast(i);
+        }
+        if (exported_sp) |sp_idx| {
+            if (sp_idx < mod.globals.len and mod.globals[sp_idx].mutable and mod.globals[sp_idx].val_type == .i32) {
+                inst.sp_global_idx = sp_idx;
+            }
+        } else if (mod.globals.len > 0 and mod.globals[0].mutable and mod.globals[0].val_type == .i32) {
+            const init_sp = asU32(inst.globals[0]);
+            if (init_sp >= 4096 and (init_sp & 15) == 0 and init_sp <= inst.memory.items.len) {
+                inst.sp_global_idx = 0;
             }
         }
 

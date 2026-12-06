@@ -551,13 +551,16 @@ pub const Scheduler = struct {
                     self.failOp(slot, .invalid_argument);
                     return op_id;
                 };
-                const stack_size = if (r.stack_size == 0) uti.default_stack_size else r.stack_size;
-                const stack_reg = self.inst.allocGoroutineStack(stack_size) catch {
-                    self.failOp(slot, .resource_exhausted);
-                    return op_id;
-                };
-                const fiber = self.inst.createFiber(func_idx, &.{r.arg}, stack_reg.topSp()) catch {
-                    self.inst.freeGoroutineStack(stack_reg);
+                const stack_reg: ?wasm_vm.StackRegion = if (self.inst.sp_global_idx != null) blk: {
+                    const stack_size = if (r.stack_size == 0) uti.default_stack_size else r.stack_size;
+                    break :blk self.inst.allocGoroutineStack(stack_size) catch {
+                        self.failOp(slot, .resource_exhausted);
+                        return op_id;
+                    };
+                } else null;
+                const saved_sp: ?u32 = if (stack_reg) |sr| sr.topSp() else null;
+                const fiber = self.inst.createFiber(func_idx, &.{r.arg}, saved_sp) catch {
+                    if (stack_reg) |sr| self.inst.freeGoroutineStack(sr);
                     self.failOp(slot, .internal_error);
                     return op_id;
                 };
@@ -576,7 +579,7 @@ pub const Scheduler = struct {
                     self.goroutines.append(self.gpa, new_g) catch {
                         var tmp = new_g;
                         tmp.deinit(self.gpa);
-                        self.inst.freeGoroutineStack(stack_reg);
+                        if (stack_reg) |sr| self.inst.freeGoroutineStack(sr);
                         self.failOp(slot, .resource_exhausted);
                         return op_id;
                     };

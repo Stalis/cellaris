@@ -1,0 +1,32 @@
+{
+  "targets": {
+    "debug": {
+      "outFile": "build/ts-http-server.wasm",
+      "textFile": "build/ts-http-server.wat",
+      "debug": true
+    },
+    "release": {
+      "outFile": "build/ts-http-server.wasm",
+      "textFile": "build/ts-http-server.wat",
+      "optimizeLevel": 2,
+      "shrinkLevel": 1,
+      "noAssert": false
+    }
+  },
+  "options": {
+    "runtime": "stub",
+    "use": [
+      "abort=assembly/dsos/dsosAbort"
+    ],
+    "disable": [
+      "simd",
+      "reference-types",
+      "threads",
+      "gc",
+      "exception-handling"
+    ],
+    "exportTable": true,
+    "initialMemory": 4,
+    "maximumMemory": 64
+  }
+}

@@ -48,3 +48,23 @@ curl -i http://127.0.0.1:8080/
 curl -i http://127.0.0.1:8080/api/info
 curl -i http://127.0.0.1:8080/health
 ```
+
+## 3. TypeScript / AssemblyScript HTTP/1.1 Server (`guests/ts/`)
+
+The exact same DSOS HTTP server is also implemented in **AssemblyScript** (`guests/ts/assembly/http_server.ts` + `guests/ts/assembly/dsos.ts`), proving language independence of the DSOS Wasm ABI:
+- Compiles via **Bun** (`bun run --cwd guests/ts build`) to a **6.5 KiB** freestanding `.wasm` binary with **strictly `"dsos"` imports only** (`--use abort=assembly/dsos/dsosAbort`, zero WASI, zero `env`).
+- Uses a Go-style UTI channel (`gPoolCh`) as a bounded semaphore over 8 pre-allocated 16 KiB per-goroutine arenas so concurrent goroutines perform zero heap allocations and never race on the stub allocator.
+
+```sh
+bun install --cwd guests/ts
+bun run --cwd guests/ts build
+
+./zig-out/bin/dsos-exec ./guests/ts/build/ts-http-server.wasm \
+  --net-scope tcp:127.0.0.1:8080 \
+  --in-memory-ramfs \
+  --in-memory-kv \
+  --subject tsweb \
+  --seed-kv tsweb.port=8080 \
+  --seed-kv "tsweb.title=DSOS TypeScript Server" \
+  --unlimited-fuel
+```

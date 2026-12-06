@@ -1,0 +1,13 @@
+{
+  "name": "dsos-ts-guests",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AssemblyScript (TypeScript -> Wasm) guest applications for DSOS",
+  "scripts": {
+    "build": "asc assembly/http_server.ts --config asconfig.json --target release",
+    "build:debug": "asc assembly/http_server.ts --config asconfig.json --target debug"
+  },
+  "devDependencies": {
+    "assemblyscript": "^0.27.31"
+  }
+}
