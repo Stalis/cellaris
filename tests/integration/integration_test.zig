@@ -20,17 +20,16 @@ const SpawnedServer = struct {
     }
 };
 
-fn spawnServer(
+fn spawnBinary(
     gpa: std.mem.Allocator,
     io: std.Io,
+    bin_path: []const u8,
     listen_arg: []const u8,
     extra_args: []const []const u8,
 ) !SpawnedServer {
-    const server_bin = build_options.server_exe_path;
-
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.append(gpa, server_bin);
+    try argv.append(gpa, bin_path);
     try argv.append(gpa, "--listen");
     try argv.append(gpa, listen_arg);
     for (extra_args) |a| try argv.append(gpa, a);
@@ -53,6 +52,15 @@ fn spawnServer(
     const uri = try gpa.dupe(u8, line["READY ".len..]);
 
     return .{ .child = child, .uri = uri };
+}
+
+fn spawnServer(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    listen_arg: []const u8,
+    extra_args: []const []const u8,
+) !SpawnedServer {
+    return spawnBinary(gpa, io, build_options.server_exe_path, listen_arg, extra_args);
 }
 
 fn runScenario(gpa: std.mem.Allocator, io: std.Io, uri: []const u8) !void {
@@ -207,4 +215,96 @@ test "integration: sandboxed Wasm guest talks to separate-process RAMFS over TCP
     const content = try verifier.readFile(gpa, "/wasm-hello.txt", 1024, .none);
     defer gpa.free(content);
     try std.testing.expectEqualStrings("Hello from sandboxed DSOS WebAssembly guest!", content);
+}
+
+test "integration: authenticated UCI config-server enforces isolation over TCP for native & Wasm clients" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const secret = "integration-cluster-secret";
+    const auth_key = dsos.auth.deriveKey(secret);
+    const wrong_key = dsos.auth.deriveKey("wrong-secret");
+
+    var server = try spawnBinary(
+        gpa,
+        io,
+        build_options.config_server_exe_path,
+        "tcp:127.0.0.1:0#2",
+        &.{ "--auth-secret", secret, "--seed", "app_beta.secret=super-secret-value" },
+    );
+    defer {
+        server.stop(io);
+        gpa.free(server.uri);
+    }
+
+    const ep = try transport.Endpoint.parse(server.uri, 2);
+
+    // 1. Unauthenticated client is rejected before execution
+    {
+        var unauth = try dsos.uci_client.Client.connect(gpa, io, ep, .{});
+        defer unauth.closeClient();
+        try std.testing.expectError(error.Unauthenticated, unauth.get(gpa, "app_beta.secret", .none));
+
+        // Forged token signed with wrong key is rejected
+        const forged = try dsos.auth.mintToken(&wrong_key, .{
+            .interface = .uci,
+            .interface_version = 1,
+            .subject = "hacker",
+            .scope = "*",
+            .rights = dsos.auth.Rights.all,
+        });
+        try std.testing.expectError(error.PermissionDenied, unauth.authenticate(&forged, .none));
+    }
+
+    // 2. Sandboxed Wasm guest authenticated as app_alpha talks to config-server over TCP
+    {
+        const wasm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, build_options.uci_app_wasm_path, gpa, .limited(8 * 1024 * 1024));
+        defer gpa.free(wasm_bytes);
+
+        const conn = try dsos.client_rt.Connection.connect(gpa, io, ep, .{});
+        defer conn.close();
+        const alpha_tok = try dsos.auth.mintToken(&auth_key, .{
+            .token_id = 10,
+            .interface = .uci,
+            .interface_version = 1,
+            .subject = "app_alpha",
+            .scope = "app_alpha.",
+            .rights = dsos.auth.Rights.read_write,
+        });
+        try conn.authenticate(&alpha_tok, .none);
+
+        var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+        defer host_env.deinit();
+        _ = try host_env.grantCapability(.{
+            .interface = dsos.uci.interface_id,
+            .interface_version = dsos.uci.version,
+            .target = .{ .connection = conn },
+        });
+
+        const res = try dsos.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
+        try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, host_env.capturedLogs(), "UCI Wasm guest completed successfully!") != null);
+    }
+
+    // 3. Admin client verifies both namespaces on the daemon
+    {
+        var admin = try dsos.uci_client.Client.connect(gpa, io, ep, .{});
+        defer admin.closeClient();
+        const admin_tok = try dsos.auth.mintToken(&auth_key, .{
+            .token_id = 99,
+            .interface = .uci,
+            .interface_version = 1,
+            .subject = "system.admin",
+            .scope = "*",
+            .rights = dsos.auth.Rights.all,
+        });
+        try admin.authenticate(&admin_tok, .none);
+
+        const alpha_val = (try admin.get(gpa, "app_alpha.ui.theme", .none)).?;
+        defer gpa.free(alpha_val);
+        try std.testing.expectEqualStrings("dark", alpha_val);
+
+        const beta_val = (try admin.get(gpa, "app_beta.secret", .none)).?;
+        defer gpa.free(beta_val);
+        try std.testing.expectEqualStrings("super-secret-value", beta_val);
+    }
 }

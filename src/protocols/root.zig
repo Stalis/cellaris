@@ -1,3 +1,5 @@
 //! Layer A — Protocol definitions root (freestanding-compatible for both host and Wasm guests).
 pub const wire = @import("core/wire.zig");
+pub const auth = @import("core/auth.zig");
 pub const ufsi = @import("ufsi/v1.zig");
+pub const uci = @import("uci/v1.zig");

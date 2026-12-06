@@ -1,19 +1,27 @@
 //! DSOS Sandboxed WebAssembly Executor (`dsos-exec`).
 //!
 //! Loads a `.wasm` binary, strictly verifies that it imports ONLY the DSOS
-//! Host ABI (rejecting WASI, POSIX, or arbitrary host functions), binds
+//! Host ABI (rejecting WASI, POSIX, or arbitrary host functions), mints
+//! scoped capability tokens for authenticated services (such as UCI), binds
 //! explicitly granted capabilities, and runs `_start`.
 //!
 //! Usage:
-//!   dsos-exec <module.wasm> [--cap ufsi=<uri>] [--in-memory-ramfs] [--fuel <N>]
+//!   dsos-exec <module.wasm>
+//!       [--cap ufsi=<uri>] [--cap uci=<uri>]
+//!       [--in-memory-ramfs] [--in-memory-kv]
+//!       [--subject <app>] [--scope <prefix>] [--rights <rwdla>]
+//!       [--auth-secret <secret>] [--fuel <N>]
 const std = @import("std");
 const Io = std.Io;
 const dsos = @import("service_kernel_project");
 const wire = dsos.wire;
+const auth = dsos.auth;
 const ufsi = dsos.ufsi;
+const uci = dsos.uci;
 const transport = dsos.transport;
 const client_rt = dsos.client_rt;
 const ramfs = dsos.ramfs;
+const kvconfig = dsos.kvconfig;
 const exec_host = dsos.exec_host;
 const wasm = dsos.wasm;
 
@@ -24,6 +32,16 @@ const LocalRamFsCtx = struct {
     fn dispatch(ctx_ptr: *anyopaque, opcode: u16, payload: []const u8, out: []u8) wire.DispatchResult {
         const self: *LocalRamFsCtx = @ptrCast(@alignCast(ctx_ptr));
         return self.fs.handle(&self.session, opcode, payload, out);
+    }
+};
+
+const LocalKvCtx = struct {
+    store: *kvconfig.KvConfig,
+    session: kvconfig.SessionState = undefined,
+
+    fn dispatch(ctx_ptr: *anyopaque, opcode: u16, payload: []const u8, out: []u8) wire.DispatchResult {
+        const self: *LocalKvCtx = @ptrCast(@alignCast(ctx_ptr));
+        return self.store.handle(&self.session, opcode, payload, out);
     }
 };
 
@@ -39,14 +57,32 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_w.interface;
 
     if (args.len < 2) {
-        try out.print("Usage: dsos-exec <module.wasm> [--cap ufsi=<uri>] [--in-memory-ramfs] [--fuel <N>]\n", .{});
+        try out.print(
+            \\Usage: dsos-exec <module.wasm> [options]
+            \\  --cap ufsi=<uri>       Grant UFSI v1 capability over Unix/TCP
+            \\  --cap uci=<uri>        Grant authenticated UCI v1 capability over Unix/TCP
+            \\  --in-memory-ramfs      Grant in-process RAMFS (UFSI v1) capability
+            \\  --in-memory-kv         Grant in-process KvConfig (UCI v1) capability
+            \\  --subject <name>       Principal identity for minted tokens (default: app_alpha)
+            \\  --scope <prefix>       Authorized key prefix (default: <subject>.)
+            \\  --rights <rwdla>       Token rights bitmask (default: rwdl)
+            \\  --auth-secret <secret> Cluster secret used to sign tokens (default: dsos-dev-secret)
+            \\  --fuel <N>             Wasm instruction budget (default: 50000000)
+            \\
+        , .{});
         try out.flush();
         return;
     }
 
     const wasm_path = args[1];
     var ufsi_uris: std.ArrayListUnmanaged([]const u8) = .empty;
+    var uci_uris: std.ArrayListUnmanaged([]const u8) = .empty;
     var use_local_ramfs = false;
+    var use_local_kv = false;
+    var subject: []const u8 = "app_alpha";
+    var explicit_scope: ?[]const u8 = null;
+    var rights_str: []const u8 = "rwdl";
+    var secret: []const u8 = "dsos-dev-secret";
     var fuel: u64 = 50_000_000;
 
     var i: usize = 2;
@@ -56,18 +92,38 @@ pub fn main(init: std.process.Init) !void {
             const spec = args[i];
             if (std.mem.startsWith(u8, spec, "ufsi=")) {
                 try ufsi_uris.append(arena, spec["ufsi=".len..]);
+            } else if (std.mem.startsWith(u8, spec, "uci=")) {
+                try uci_uris.append(arena, spec["uci=".len..]);
             } else {
-                try out.print("Unknown capability spec: {s} (expected ufsi=<uri>)\n", .{spec});
+                try out.print("Unknown capability spec: {s} (expected ufsi=<uri> or uci=<uri>)\n", .{spec});
                 try out.flush();
                 return error.InvalidCapabilitySpec;
             }
         } else if (std.mem.eql(u8, args[i], "--in-memory-ramfs")) {
             use_local_ramfs = true;
+        } else if (std.mem.eql(u8, args[i], "--in-memory-kv")) {
+            use_local_kv = true;
+        } else if (std.mem.eql(u8, args[i], "--subject") and i + 1 < args.len) {
+            i += 1;
+            subject = args[i];
+        } else if (std.mem.eql(u8, args[i], "--scope") and i + 1 < args.len) {
+            i += 1;
+            explicit_scope = args[i];
+        } else if (std.mem.eql(u8, args[i], "--rights") and i + 1 < args.len) {
+            i += 1;
+            rights_str = args[i];
+        } else if (std.mem.eql(u8, args[i], "--auth-secret") and i + 1 < args.len) {
+            i += 1;
+            secret = args[i];
         } else if (std.mem.eql(u8, args[i], "--fuel") and i + 1 < args.len) {
             i += 1;
             fuel = try std.fmt.parseInt(u64, args[i], 10);
         }
     }
+
+    const scope = explicit_scope orelse try std.fmt.allocPrint(arena, "{s}.", .{subject});
+    const rights = try auth.Rights.parseString(rights_str);
+    const auth_key = auth.deriveKey(secret);
 
     const wasm_bytes = try Io.Dir.cwd().readFileAlloc(io, wasm_path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(wasm_bytes);
@@ -92,29 +148,90 @@ pub fn main(init: std.process.Init) !void {
         });
         try out.print("[dsos-exec] granted cap={d} -> UFSI v1 ({s})\n", .{ cap_id, uri });
     }
+    for (uci_uris.items) |uri| {
+        const ep = try transport.Endpoint.parse(uri, 2);
+        const conn = try client_rt.Connection.connect(gpa, io, ep, .{});
+        try conns.append(gpa, conn);
+        const tok = try auth.mintToken(&auth_key, .{
+            .token_id = 1,
+            .interface = uci.interface_id,
+            .interface_version = uci.version,
+            .subject = subject,
+            .scope = scope,
+            .rights = rights,
+        });
+        try conn.authenticate(&tok, .none);
+        const cap_id = try host_env.grantCapability(.{
+            .interface = uci.interface_id,
+            .interface_version = uci.version,
+            .target = .{ .connection = conn },
+        });
+        try out.print("[dsos-exec] granted cap={d} -> UCI v1 ({s}, subject={s}, scope={s})\n", .{
+            cap_id, uri, subject, scope,
+        });
+    }
 
-    // Optional in-process RAMFS capability (zero-socket SIP mode)
+    // Optional in-process RAMFS capability
     var local_fs: ?ramfs.RamFs = null;
-    var local_ctx: LocalRamFsCtx = undefined;
-    var local_ep: ?exec_host.LocalEndpoint = null;
+    var local_ramfs_ctx: LocalRamFsCtx = undefined;
+    var local_ramfs_ep: ?exec_host.LocalEndpoint = null;
     defer {
-        if (local_ep) |*ep| ep.deinit();
+        if (local_ramfs_ep) |*ep| ep.deinit();
         if (local_fs) |*fs| {
-            fs.deinitSession(&local_ctx.session);
+            fs.deinitSession(&local_ramfs_ctx.session);
             fs.deinit();
         }
     }
     if (use_local_ramfs) {
         local_fs = ramfs.RamFs.init(gpa, io, .{});
-        local_ctx = .{ .fs = &local_fs.? };
-        local_fs.?.initSession(&local_ctx.session);
-        local_ep = try exec_host.LocalEndpoint.init(gpa, &local_ctx, LocalRamFsCtx.dispatch, 32);
+        local_ramfs_ctx = .{ .fs = &local_fs.? };
+        local_fs.?.initSession(&local_ramfs_ctx.session);
+        local_ramfs_ep = try exec_host.LocalEndpoint.init(gpa, &local_ramfs_ctx, LocalRamFsCtx.dispatch, 32);
         const cap_id = try host_env.grantCapability(.{
             .interface = ufsi.interface_id,
             .interface_version = ufsi.version,
-            .target = .{ .local = &local_ep.? },
+            .target = .{ .local = &local_ramfs_ep.? },
         });
         try out.print("[dsos-exec] granted cap={d} -> UFSI v1 (in-memory RAMFS)\n", .{cap_id});
+    }
+
+    // Optional in-process KvConfig capability (pre-seeded with another app's secret to demonstrate isolation)
+    var local_kv: ?kvconfig.KvConfig = null;
+    var local_kv_ctx: LocalKvCtx = undefined;
+    var local_kv_ep: ?exec_host.LocalEndpoint = null;
+    defer {
+        if (local_kv_ep) |*ep| ep.deinit();
+        if (local_kv) |*kv| {
+            kv.deinitSession(&local_kv_ctx.session);
+            kv.deinit();
+        }
+    }
+    if (use_local_kv) {
+        local_kv = kvconfig.KvConfig.init(gpa, io, .{});
+        try local_kv.?.seed("app_beta.secret", "beta-private-api-key");
+        local_kv_ctx = .{ .store = &local_kv.? };
+        local_kv.?.initSession(&local_kv_ctx.session);
+
+        const tok = try auth.mintToken(&auth_key, .{
+            .token_id = 1,
+            .interface = uci.interface_id,
+            .interface_version = uci.version,
+            .subject = subject,
+            .scope = scope,
+            .rights = rights,
+        });
+        const principal = try auth.verifyToken(&auth_key, &tok, uci.interface_id, uci.version, 0);
+        local_kv.?.onAuthenticated(&local_kv_ctx.session, principal);
+
+        local_kv_ep = try exec_host.LocalEndpoint.init(gpa, &local_kv_ctx, LocalKvCtx.dispatch, 32);
+        const cap_id = try host_env.grantCapability(.{
+            .interface = uci.interface_id,
+            .interface_version = uci.version,
+            .target = .{ .local = &local_kv_ep.? },
+        });
+        try out.print("[dsos-exec] granted cap={d} -> UCI v1 (in-memory KvConfig, subject={s}, scope={s})\n", .{
+            cap_id, subject, scope,
+        });
     }
 
     try out.print("[dsos-exec] verifying & executing {s} (fuel={d})...\n", .{ wasm_path, fuel });

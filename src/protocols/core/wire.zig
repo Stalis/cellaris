@@ -35,12 +35,16 @@ pub const EndpointId = u64;
 pub const OperationId = u64;
 
 pub const InterfaceId = enum(u16) {
+    /// Core session authentication handshake (handled by service runtime).
+    auth = 0,
     /// Unified FileSystem Interface.
     ufsi = 1,
     // Reserved for future interfaces; not implemented.
     uti = 2,
     umi = 3,
     uni = 4,
+    /// Unified Configuration Interface (key-value config with scope auth).
+    uci = 5,
     _,
 };
 
@@ -66,6 +70,8 @@ pub const ErrorCode = enum(u16) {
     busy = 7,
     /// Service is shutting down; request was NOT accepted.
     unavailable = 8,
+    /// Session has not authenticated with a valid capability token.
+    unauthenticated = 9,
 
     // Operation errors (normally sent after acceptance).
     not_found = 16,

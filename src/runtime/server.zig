@@ -23,6 +23,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const wire = @import("../protocols/core/wire.zig");
+const auth = @import("../protocols/core/auth.zig");
 const transport = @import("../transports/transport.zig");
 const log = std.log.scoped(.dsos_server);
 
@@ -33,6 +34,11 @@ pub const Options = struct {
     max_connections: u16 = 64,
     /// Test hook: delays worker execution without sleeping on readers.
     injected_delay: Io.Duration = .zero,
+    /// Optional shared HMAC key for verifying internal capability tokens (`InterfaceId.auth`).
+    auth_key: ?[auth.key_len]u8 = null,
+    /// When true, rejects service operations with `unauthenticated` until the
+    /// session authenticates with a valid capability token for this interface.
+    require_auth: bool = false,
 };
 
 pub fn Server(comptime Service: type) type {
@@ -59,6 +65,7 @@ pub fn Server(comptime Service: type) type {
             server: *Self,
             stream: net.Stream,
             session: Service.Session = undefined,
+            principal: ?auth.Principal = null,
             refcount: std.atomic.Value(u32) = .init(1),
             peer: wire.EndpointId = 0,
             write_mutex: Io.Mutex = .init,
@@ -93,6 +100,7 @@ pub fn Server(comptime Service: type) type {
         ) !*Self {
             std.debug.assert(options.workers > 0);
             std.debug.assert(options.queue_capacity > 0);
+            std.debug.assert(!options.require_auth or options.auth_key != null);
             const qbuf = try gpa.alloc(Job, options.queue_capacity);
             errdefer gpa.free(qbuf);
 
@@ -246,6 +254,13 @@ pub fn Server(comptime Service: type) type {
             }
             conn.peer = h.source;
 
+            // Core session authentication handshake (inline for strict ordering
+            // before any subsequent pipelined service requests on this stream).
+            if (h.interface == .auth) {
+                self.handleAuthFrame(conn, frame);
+                return;
+            }
+
             // Reject before acceptance if the envelope cannot be dispatched.
             const reject_code: ?wire.ErrorCode = if (h.destination != self.endpoint_id)
                 .unknown_endpoint
@@ -253,6 +268,8 @@ pub fn Server(comptime Service: type) type {
                 .unknown_interface
             else if (h.interface_version != Service.interface_version)
                 .unsupported_interface_version
+            else if (self.options.require_auth and conn.principal == null)
+                .unauthenticated
             else
                 null;
 
@@ -309,6 +326,60 @@ pub fn Server(comptime Service: type) type {
             self.writeReply(conn, h, .accepted, &.{});
             conn.write_mutex.unlock(io);
             log.info("ACCEPTED  op={x} ep={x} opcode={d}", .{ h.operation_id, h.source, h.opcode });
+        }
+
+        fn handleAuthFrame(self: *Self, conn: *Conn, frame: wire.Frame) void {
+            const io = self.io;
+            const h = frame.header;
+            const reject_code: ?wire.ErrorCode = if (h.destination != self.endpoint_id)
+                .unknown_endpoint
+            else if (h.interface_version != auth.version)
+                .unsupported_interface_version
+            else if (h.opcode != @intFromEnum(auth.Opcode.authenticate))
+                .unknown_operation
+            else if (self.options.auth_key == null)
+                .unsupported_operation
+            else
+                null;
+
+            if (reject_code) |code| {
+                const fail_bytes = wire.encodeFailure(code);
+                conn.write_mutex.lockUncancelable(io);
+                defer conn.write_mutex.unlock(io);
+                self.writeReply(conn, h, .failure, &fail_bytes);
+                return;
+            }
+
+            const key = self.options.auth_key.?;
+            const tok = auth.decodeToken(frame.payload) catch {
+                const fail_bytes = wire.encodeFailure(.malformed_message);
+                conn.write_mutex.lockUncancelable(io);
+                defer conn.write_mutex.unlock(io);
+                self.writeReply(conn, h, .failure, &fail_bytes);
+                return;
+            };
+
+            const principal = auth.verifyToken(&key, &tok, Service.interface, Service.interface_version, 0) catch {
+                const fail_bytes = wire.encodeFailure(.permission_denied);
+                conn.write_mutex.lockUncancelable(io);
+                defer conn.write_mutex.unlock(io);
+                self.writeReply(conn, h, .failure, &fail_bytes);
+                log.warn("AUTH_DENY op={x} ep={x} subject={s}", .{ h.operation_id, h.source, tok.subject() });
+                return;
+            };
+
+            conn.principal = principal;
+            if (@hasDecl(Service, "onAuthenticated")) {
+                self.service.onAuthenticated(&conn.session, principal);
+            }
+
+            conn.write_mutex.lockUncancelable(io);
+            self.writeReply(conn, h, .accepted, &.{});
+            self.writeReply(conn, h, .completion, &.{});
+            conn.write_mutex.unlock(io);
+            log.info("AUTH_OK   op={x} ep={x} subject={s} scope={s}", .{
+                h.operation_id, h.source, principal.subject(), principal.scope(),
+            });
         }
 
         fn writeReply(self: *Self, conn: *Conn, req: wire.Header, category: wire.Category, payload: []const u8) void {

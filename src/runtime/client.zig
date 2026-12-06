@@ -17,6 +17,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const wire = @import("../protocols/core/wire.zig");
+const auth = @import("../protocols/core/auth.zig");
 const transport = @import("../transports/transport.zig");
 const log = std.log.scoped(.dsos_client);
 
@@ -275,6 +276,30 @@ pub const Connection = struct {
         defer c.mutex.unlock(c.io);
         const slot = c.lookup(id) orelse return;
         if (slot.state.isTerminal()) c.release(slot) else if (slot.state != .cancelled) slot.state = .cancelled;
+    }
+
+    pub const AuthError = SubmitError || WaitError || error{
+        PermissionDenied,
+        UnsupportedOperation,
+        ProtocolError,
+        OutcomeUnknown,
+    };
+
+    /// Authenticates this connection session with a signed DSOS capability token.
+    pub fn authenticate(c: *Connection, token: *const auth.Token, timeout: Io.Timeout) AuthError!void {
+        var buf: [auth.max_encoded_len]u8 = undefined;
+        const payload = auth.encodeToken(token, &buf) catch return error.PayloadTooLarge;
+        const op_id = try c.submit(auth.interface_id, auth.version, @intFromEnum(auth.Opcode.authenticate), payload);
+        const outcome = try c.wait(op_id, timeout);
+        switch (outcome) {
+            .completed => |comp| comp.deinit(c.gpa),
+            .outcome_unknown => return error.OutcomeUnknown,
+            .failed => |f| return switch (f.code) {
+                .permission_denied => error.PermissionDenied,
+                .unsupported_operation => error.UnsupportedOperation,
+                else => error.ProtocolError,
+            },
+        }
     }
 
     pub fn isClosed(c: *Connection) bool {

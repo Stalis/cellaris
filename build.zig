@@ -32,6 +32,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(server_exe);
 
+    // UCI KV configuration daemon binary
+    const config_server_exe = b.addExecutable(.{
+        .name = "config-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/demos/config_server.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "service_kernel_project", .module = dsos_mod },
+            },
+        }),
+    });
+    b.installArtifact(config_server_exe);
+
     // Client demo binary
     const demo_exe = b.addExecutable(.{
         .name = "ufsi-demo",
@@ -94,6 +108,21 @@ pub fn build(b: *std.Build) void {
     ufsi_guest_wasm.rdynamic = true;
     b.installArtifact(ufsi_guest_wasm);
 
+    const uci_guest_wasm = b.addExecutable(.{
+        .name = "uci-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/uci_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    uci_guest_wasm.entry = .disabled;
+    uci_guest_wasm.rdynamic = true;
+    b.installArtifact(uci_guest_wasm);
+
     const rogue_guest_wasm = b.addExecutable(.{
         .name = "rogue-app",
         .root_module = b.createModule(.{
@@ -108,35 +137,43 @@ pub fn build(b: *std.Build) void {
     // Test runner options: supply paths to built binaries and guest wasm modules
     const test_options = b.addOptions();
     test_options.addOptionPath("server_exe_path", server_exe.getEmittedBin());
+    test_options.addOptionPath("config_server_exe_path", config_server_exe.getEmittedBin());
     test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 
     const test_options_mod = test_options.createModule();
 
-    // Dedicated Wasm sandbox test step (runs cleanly without sockets)
-    const wasm_test_step = b.step("test-wasm", "Run WebAssembly parser, verifier, sandbox, and guest tests");
-    const wasm_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/exec/wasm_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "dsos", .module = dsos_internal_mod },
-                .{ .name = "service_kernel_project", .module = dsos_mod },
-                .{ .name = "build_options", .module = test_options_mod },
-            },
-        }),
-    });
-    const run_wasm_test = b.addRunArtifact(wasm_test);
-    wasm_test_step.dependOn(&run_wasm_test.step);
+    // Dedicated sandbox-friendly test step (Wasm + Auth + UCI, no sockets required)
+    const wasm_test_step = b.step("test-wasm", "Run WebAssembly, Auth, and UCI sandbox tests (no sockets)");
+    for ([_][]const u8{
+        "tests/protocol/auth_uci_test.zig",
+        "tests/exec/wasm_test.zig",
+    }) |root_path| {
+        const t = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(root_path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "dsos", .module = dsos_internal_mod },
+                    .{ .name = "service_kernel_project", .module = dsos_mod },
+                    .{ .name = "build_options", .module = test_options_mod },
+                },
+            }),
+        });
+        const run_t = b.addRunArtifact(t);
+        wasm_test_step.dependOn(&run_t.step);
+    }
 
     // Full test step
-    const test_step = b.step("test", "Run all unit, protocol, runtime, wasm, and integration tests");
+    const test_step = b.step("test", "Run all unit, protocol, auth, UCI, runtime, wasm, and integration tests");
 
     const test_roots = [_][]const u8{
         "src/root.zig",
         "tests/protocol/wire_test.zig",
         "tests/protocol/ufsi_test.zig",
+        "tests/protocol/auth_uci_test.zig",
         "tests/protocol/ufsi_fs_test.zig",
         "tests/runtime/runtime_test.zig",
         "tests/exec/wasm_test.zig",

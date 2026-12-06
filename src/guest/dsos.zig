@@ -6,7 +6,9 @@
 const std = @import("std");
 const protocols = @import("protocols");
 pub const wire = protocols.wire;
+pub const auth = protocols.auth;
 pub const ufsi = protocols.ufsi;
+pub const uci = protocols.uci;
 
 pub const abi = struct {
     pub extern "dsos" fn cap_count() callconv(.c) i32;
@@ -65,6 +67,7 @@ pub const GuestError = error{
     ProtocolError,
     ServiceFailed,
     OutcomeUnknown,
+    Unauthenticated,
     NotFound,
     InvalidHandle,
     PermissionDenied,
@@ -103,6 +106,7 @@ pub fn waitRaw(cap_id: i32, op_id: u64, timeout_ms: i64, out_buf: []u8) GuestErr
 fn mapWireErr(code: u32) GuestError {
     const ec: wire.ErrorCode = @enumFromInt(@as(u16, @truncate(code)));
     return switch (ec) {
+        .unauthenticated => error.Unauthenticated,
         .not_found => error.NotFound,
         .invalid_handle => error.InvalidHandle,
         .permission_denied => error.PermissionDenied,
@@ -184,5 +188,82 @@ pub const UfsiClient = struct {
         const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
         if (w.meta.kind == 1) return mapWireErr(w.meta.value);
         if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+};
+
+/// Freestanding UCI v1 client operating purely through a granted `CapId`.
+pub const UciClient = struct {
+    cap_id: i32,
+
+    pub fn discover() ?UciClient {
+        const cap = findCapability(uci.interface_id, uci.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn whoami(self: UciClient) GuestError!auth.Principal {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uci.Opcode.whoami), &.{});
+        var resp_buf: [256]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uci.decodeResult(.whoami, w.payload) catch return error.ProtocolError;
+        const info = res.whoami;
+        if (info.subject.len > auth.max_subject_len or info.scope.len > auth.max_scope_len) return error.ProtocolError;
+        var p: auth.Principal = .{
+            .rights = info.rights,
+            .subject_len = @intCast(info.subject.len),
+            .scope_len = @intCast(info.scope.len),
+        };
+        @memcpy(p.subject_buf[0..info.subject.len], info.subject);
+        @memcpy(p.scope_buf[0..info.scope.len], info.scope);
+        return p;
+    }
+
+    pub fn set(self: UciClient, key: []const u8, value: []const u8) GuestError!void {
+        var req_buf: [4096]u8 = undefined;
+        const payload = uci.encodeRequest(.{ .set = .{ .key = key, .value = value } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uci.Opcode.set), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn get(self: UciClient, key: []const u8, out_buf: []u8) GuestError!?[]const u8 {
+        var req_buf: [uci.max_key_len + 8]u8 = undefined;
+        const payload = uci.encodeRequest(.{ .get = .{ .key = key } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uci.Opcode.get), payload);
+        var resp_buf: [4096]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uci.decodeResult(.get, w.payload) catch return error.ProtocolError;
+        if (!res.get.exists) return null;
+        if (res.get.value.len > out_buf.len) return error.ResourceExhausted;
+        @memcpy(out_buf[0..res.get.value.len], res.get.value);
+        return out_buf[0..res.get.value.len];
+    }
+
+    pub fn delete(self: UciClient, key: []const u8) GuestError!bool {
+        var req_buf: [uci.max_key_len + 8]u8 = undefined;
+        const payload = uci.encodeRequest(.{ .delete = .{ .key = key } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uci.Opcode.delete), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uci.decodeResult(.delete, w.payload) catch return error.ProtocolError;
+        return res.delete.existed;
+    }
+
+    pub fn list(self: UciClient, prefix: []const u8, out_buf: []u8) GuestError!uci.KeyList {
+        var req_buf: [uci.max_key_len + 8]u8 = undefined;
+        const payload = uci.encodeRequest(.{ .list = .{ .prefix = prefix } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uci.Opcode.list), payload);
+        const w = try waitRaw(self.cap_id, op_id, -1, out_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uci.decodeResult(.list, w.payload) catch return error.ProtocolError;
+        return res.list;
     }
 };
