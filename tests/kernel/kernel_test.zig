@@ -181,3 +181,77 @@ test "kernel service manager: read-only UPI principal cannot spawn or stop servi
         else => return error.TestUnexpectedResult,
     }
 }
+
+test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI commands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script =
+        \\help
+        \\caps
+        \\ps
+        \\write /greeting.txt Hello from dsh.wasm!
+        \\cat /greeting.txt
+        \\stat /greeting.txt
+        \\cfg set demo.mode sandbox
+        \\cfg get demo.mode
+        \\cfg list demo.
+        \\run /ufsi-app.wasm --as fsjob --grant ufsi
+        \\run /uci-app.wasm --as app_alpha --grant uci:app_alpha.:rw
+        \\run /uti-app.wasm --as gojob
+        \\ps
+        \\exit
+        \\
+    ;
+
+    const con = try dsos.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
+    defer con.deinit();
+
+    const kern = try kernel_mod.Kernel.init(gpa, io, .{ .console = con });
+    defer kern.deinit();
+
+    try kern.seedConfig("app_beta.secret", "shell-protected");
+
+    const modules = [_]struct { path: []const u8, bin: []const u8 }{
+        .{ .path = "/dsh.wasm", .bin = build_options.dsh_wasm_path },
+        .{ .path = "/ufsi-app.wasm", .bin = build_options.ufsi_app_wasm_path },
+        .{ .path = "/uci-app.wasm", .bin = build_options.uci_app_wasm_path },
+        .{ .path = "/uti-app.wasm", .bin = build_options.uti_app_wasm_path },
+    };
+    for (modules) |m| {
+        const bytes = try readFile(gpa, io, m.bin);
+        defer gpa.free(bytes);
+        try kern.installModule(m.path, bytes);
+    }
+
+    const dsh_sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .never,
+        .fuel = 0,
+        .name = "dsh",
+        .module_path = "/dsh.wasm",
+        .grants = &.{
+            .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
+            .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = auth.Rights.all, .scope = "*" },
+        },
+    });
+
+    const wres = try kern.waitService(dsh_sid);
+    try std.testing.expectEqual(upi.ServiceState.exited, wres.state);
+    try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
+
+    const out = try con.capturedOutput(gpa);
+    defer gpa.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "DSOS Service Shell (dsh.wasm)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "kernel.uconi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hello from dsh.wasm!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "demo.mode = sandbox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Wasm guest completed successfully!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "UCI Wasm guest completed successfully!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "UTI goroutine Wasm guest completed successfully!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "fsjob") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bye.") != null);
+}

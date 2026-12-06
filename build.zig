@@ -74,6 +74,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exec_exe);
 
+    // Kernel + interactive Wasm shell boot binary
+    const boot_exe = b.addExecutable(.{
+        .name = "dsos-boot",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/demos/dsos_boot.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "service_kernel_project", .module = dsos_mod },
+            },
+        }),
+    });
+    b.installArtifact(boot_exe);
+
     // WebAssembly guest target (freestanding: NO WASI, NO POSIX, DSOS ABI only)
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -168,6 +182,21 @@ pub fn build(b: *std.Build) void {
     upi_guest_wasm.rdynamic = true;
     b.installArtifact(upi_guest_wasm);
 
+    const dsh_guest_wasm = b.addExecutable(.{
+        .name = "dsh",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/dsh.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    dsh_guest_wasm.entry = .disabled;
+    dsh_guest_wasm.rdynamic = true;
+    b.installArtifact(dsh_guest_wasm);
+
     const deadlock_guest_wasm = b.addExecutable(.{
         .name = "deadlock-app",
         .root_module = b.createModule(.{
@@ -202,6 +231,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
     test_options.addOptionPath("http_server_wasm_path", http_server_wasm.getEmittedBin());
     test_options.addOptionPath("upi_app_wasm_path", upi_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("dsh_wasm_path", dsh_guest_wasm.getEmittedBin());
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 

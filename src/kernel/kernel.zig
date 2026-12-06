@@ -21,10 +21,12 @@ const uti = @import("../protocols/uti/v1.zig");
 const uni = @import("../protocols/uni/v1.zig");
 const uci = @import("../protocols/uci/v1.zig");
 const upi = @import("../protocols/upi/v1.zig");
+const uconi = @import("../protocols/uconi/v1.zig");
 const client_rt = @import("../runtime/client.zig");
 const ramfs = @import("../services/ramfs/ramfs.zig");
 const kvconfig = @import("../services/kvconfig/kvconfig.zig");
 const netd = @import("../services/netd/netd.zig");
+const uconi_srv = @import("../services/uconi/uconi.zig");
 const exec_host = @import("../exec/host.zig");
 const scheduler = @import("../exec/scheduler.zig");
 const wasm_mod = @import("../exec/wasm/module.zig");
@@ -39,6 +41,8 @@ pub const KernelOptions = struct {
     max_restarts: u32 = 3,
     max_log_bytes: usize = 64 * 1024,
     virtual_clock: bool = true,
+    /// Optional console service backing `InterfaceId.uconi` (e.g. stdio or scripted memory console).
+    console: ?*uconi_srv.ConsoleService = null,
 };
 
 const OwnedGrant = struct {
@@ -412,11 +416,12 @@ pub const Kernel = struct {
             k.kv.deinit();
         }
 
-        // Register built-in kernel services (IDs 1..4) in the unified service table
+        // Register built-in kernel services (IDs 1..5) in the unified service table
         try k.registerKernelBuiltin("kernel.ufsi", "builtin://ramfs");
         try k.registerKernelBuiltin("kernel.uci", "builtin://kvconfig");
         try k.registerKernelBuiltin("kernel.uni", "builtin://netd");
         try k.registerKernelBuiltin("kernel.upi", "builtin://kernel");
+        try k.registerKernelBuiltin("kernel.uconi", "builtin://console");
         return k;
     }
 
@@ -853,6 +858,9 @@ pub const Kernel = struct {
         var upi_sess: ?*UpiSession = null;
         defer if (upi_sess) |us| us.deinit();
 
+        var con_sess: ?*uconi_srv.ConsoleSession = null;
+        defer if (con_sess) |cs| cs.deinit();
+
         for (rec.grants) |g| {
             const tok_id = self.next_token_id.fetchAdd(1, .monotonic);
             switch (g.interface) {
@@ -926,6 +934,25 @@ pub const Kernel = struct {
                         .interface = upi.interface_id,
                         .interface_version = upi.version,
                         .target = .{ .async_local = upi_sess.?.asyncEndpoint() },
+                    }) catch return .{ .trapped = true, .exit_code = -3 };
+                },
+                .uconi => {
+                    if (con_sess != null) continue;
+                    const con = self.options.console orelse continue;
+                    const tok = auth.mintToken(&self.cluster_key, .{
+                        .token_id = tok_id,
+                        .interface = uconi.interface_id,
+                        .interface_version = uconi.version,
+                        .subject = rec.name,
+                        .scope = g.scope,
+                        .rights = g.rights,
+                    }) catch return .{ .trapped = true, .exit_code = -3 };
+                    const p = auth.verifyToken(&self.cluster_key, &tok, uconi.interface_id, uconi.version, 0) catch return .{ .trapped = true, .exit_code = -3 };
+                    con_sess = con.openSession(p) catch return .{ .trapped = true, .exit_code = -3 };
+                    _ = host_env.grantCapability(.{
+                        .interface = uconi.interface_id,
+                        .interface_version = uconi.version,
+                        .target = .{ .async_local = con_sess.?.asyncEndpoint() },
                     }) catch return .{ .trapped = true, .exit_code = -3 };
                 },
                 else => {},

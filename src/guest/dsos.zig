@@ -12,6 +12,7 @@ pub const uti = protocols.uti;
 pub const uni = protocols.uni;
 pub const uci = protocols.uci;
 pub const upi = protocols.upi;
+pub const uconi = protocols.uconi;
 
 pub const abi = struct {
     pub extern "dsos" fn cap_count() callconv(.c) i32;
@@ -591,5 +592,53 @@ pub const UpiClient = struct {
         const n = @min(res.logs.data.len, out_buf.len);
         @memcpy(out_buf[0..n], res.logs.data[0..n]);
         return .{ .total_len = res.logs.total_len, .data = out_buf[0..n] };
+    }
+};
+
+/// Freestanding UConI v1 client (Unified Console Interface).
+pub const UConIClient = struct {
+    cap_id: i32,
+
+    pub fn discover() ?UConIClient {
+        const cap = findCapability(uconi.interface_id, uconi.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn write(self: UConIClient, data: []const u8) GuestError!void {
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const chunk = data[pos..][0..@min(data.len - pos, 2000)];
+            var req_buf: [2048]u8 = undefined;
+            const payload = uconi.encodeRequest(.{ .write = .{ .data = chunk } }, &req_buf) catch return error.ProtocolError;
+            const op_id = try submitRaw(self.cap_id, @intFromEnum(uconi.Opcode.write), payload);
+            var resp_buf: [16]u8 = undefined;
+            const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+            if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+            if (w.meta.kind != 0) return error.OutcomeUnknown;
+            pos += chunk.len;
+        }
+    }
+
+    pub fn printFmt(self: UConIClient, comptime fmt: []const u8, args: anytype) void {
+        var buf: [512]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        self.write(s) catch {};
+    }
+
+    /// Reads one line (CR/LF stripped). Returns `null` on EOF.
+    pub fn readLine(self: UConIClient, out_buf: []u8) GuestError!?[]const u8 {
+        var req_buf: [8]u8 = undefined;
+        const cap_len: u32 = @intCast(@min(out_buf.len, 2048));
+        const payload = uconi.encodeRequest(.{ .read_line = .{ .max_len = cap_len } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uconi.Opcode.read_line), payload);
+        var resp_buf: [2048 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uconi.decodeResult(.read_line, w.payload) catch return error.ProtocolError;
+        if (res.read_line.eof) return null;
+        const n = @min(res.read_line.line.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.read_line.line[0..n]);
+        return out_buf[0..n];
     }
 };

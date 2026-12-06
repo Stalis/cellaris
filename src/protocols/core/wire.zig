@@ -47,6 +47,8 @@ pub const InterfaceId = enum(u16) {
     uci = 5,
     /// Unified Process/Service Interface (kernel service manager).
     upi = 6,
+    /// Unified Console Interface (terminal I/O capability).
+    uconi = 7,
     _,
 };
 

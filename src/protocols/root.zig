@@ -6,3 +6,4 @@ pub const uti = @import("uti/v1.zig");
 pub const uni = @import("uni/v1.zig");
 pub const uci = @import("uci/v1.zig");
 pub const upi = @import("upi/v1.zig");
+pub const uconi = @import("uconi/v1.zig");
