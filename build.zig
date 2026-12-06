@@ -222,6 +222,76 @@ pub fn build(b: *std.Build) void {
     rogue_guest_wasm.entry = .disabled;
     rogue_guest_wasm.rdynamic = true;
 
+    // -------------------------------------------------------------------------
+    // Bare-Metal aarch64 Kernel (`zig-out/bin/dsos-kernel.elf`, QEMU `virt`)
+    // -------------------------------------------------------------------------
+    const aarch64_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const qemu_hvf = b.option(
+        bool,
+        "hvf",
+        "Use macOS Apple Silicon Hypervisor.framework (-accel hvf -cpu host) for run-qemu",
+    ) orelse false;
+
+    const kernel_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel_root.zig"),
+        .target = aarch64_target,
+        .optimize = .ReleaseSafe,
+    });
+
+    const kernel_root_mod = b.createModule(.{
+        .root_source_file = b.path("src/arch/aarch64/main.zig"),
+        .target = aarch64_target,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "kernel_core", .module = kernel_core_mod },
+        },
+    });
+    kernel_root_mod.addAssemblyFile(b.path("src/arch/aarch64/boot.S"));
+    kernel_root_mod.addAnonymousImport("dsh.wasm", .{ .root_source_file = dsh_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("ufsi-app.wasm", .{ .root_source_file = ufsi_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("uci-app.wasm", .{ .root_source_file = uci_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("uti-app.wasm", .{ .root_source_file = uti_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("upi-app.wasm", .{ .root_source_file = upi_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("rogue-app.wasm", .{ .root_source_file = rogue_guest_wasm.getEmittedBin() });
+
+    const kernel_elf = b.addExecutable(.{
+        .name = "dsos-kernel.elf",
+        .root_module = kernel_root_mod,
+    });
+    kernel_elf.setLinkerScript(b.path("src/arch/aarch64/linker.ld"));
+
+    const install_kernel = b.addInstallArtifact(kernel_elf, .{});
+    const kernel_step = b.step("kernel", "Build bare-metal aarch64 DSOS kernel ELF (zig-out/bin/dsos-kernel.elf)");
+    kernel_step.dependOn(&install_kernel.step);
+
+    const run_qemu = b.addSystemCommand(&.{
+        "qemu-system-aarch64",
+        "-M",
+        "virt",
+        "-nographic",
+        "-m",
+        "64M",
+    });
+    if (qemu_hvf) {
+        run_qemu.addArgs(&.{ "-accel", "hvf", "-cpu", "host" });
+    } else {
+        run_qemu.addArgs(&.{ "-cpu", "cortex-a57" });
+    }
+    run_qemu.addArg("-kernel");
+    run_qemu.addArtifactArg(kernel_elf);
+    const run_qemu_step = b.step("run-qemu", "Boot bare-metal aarch64 DSOS kernel interactively in QEMU");
+    run_qemu_step.dependOn(&run_qemu.step);
+
+    const test_qemu = b.addSystemCommand(&.{ "python3", "tests/qemu_smoke.py" });
+    test_qemu.addArtifactArg(kernel_elf);
+    if (qemu_hvf) test_qemu.addArg("--hvf");
+    const test_qemu_step = b.step("test-qemu", "Run automated bare-metal aarch64 QEMU smoke test");
+    test_qemu_step.dependOn(&test_qemu.step);
+
     // Test runner options: supply paths to built binaries and guest wasm modules
     const test_options = b.addOptions();
     test_options.addOptionPath("server_exe_path", server_exe.getEmittedBin());

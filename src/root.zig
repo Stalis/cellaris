@@ -26,6 +26,7 @@ pub const wasm = @import("exec/wasm/wasm.zig");
 pub const quota = @import("kernel/quota.zig");
 pub const initrd = @import("kernel/initrd.zig");
 pub const kernel = @import("kernel/kernel.zig");
+pub const kernel_heap = @import("arch/aarch64/heap.zig");
 
 test {
     _ = wire;

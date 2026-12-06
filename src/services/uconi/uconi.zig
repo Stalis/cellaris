@@ -371,17 +371,29 @@ pub const ConsoleService = struct {
     pub fn initFreestanding(gpa: std.mem.Allocator, backend: Backend) !*ConsoleService {
         const s = try gpa.create(ConsoleService);
         errdefer gpa.destroy(s);
-        switch (backend) {
-            .memory => |script| {
-                const copy = try gpa.dupe(u8, script);
-                s.* = .{ .gpa = gpa, .kind = .memory, .in_script = copy };
-            },
-            .char_device => |dev| {
-                s.* = .{ .gpa = gpa, .kind = .char_device, .char_dev = dev };
-            },
-            else => {
-                s.* = .{ .gpa = gpa, .kind = .stdio };
-            },
+        if (comptime pal.is_hosted) {
+            switch (backend) {
+                .memory => |script| {
+                    const copy = try gpa.dupe(u8, script);
+                    s.* = .{ .gpa = gpa, .kind = .memory, .in_script = copy };
+                },
+                .char_device => |dev| {
+                    s.* = .{ .gpa = gpa, .kind = .char_device, .char_dev = dev };
+                },
+                .stdio => {
+                    s.* = .{ .gpa = gpa, .kind = .stdio };
+                },
+            }
+        } else {
+            switch (backend) {
+                .memory => |script| {
+                    const copy = try gpa.dupe(u8, script);
+                    s.* = .{ .gpa = gpa, .kind = .memory, .in_script = copy };
+                },
+                .char_device => |dev| {
+                    s.* = .{ .gpa = gpa, .kind = .char_device, .char_dev = dev };
+                },
+            }
         }
         return s;
     }

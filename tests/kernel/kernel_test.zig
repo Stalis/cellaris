@@ -434,3 +434,56 @@ test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART si
     try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "/dsh.wasm") != null);
     try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "bye.") != null);
 }
+
+test "kernel heap: coalescing, arbitrary alignment, resize, and full reclamation" {
+    const backing = try std.testing.allocator.alignedAlloc(u8, .@"16", 256 * 1024);
+    defer std.testing.allocator.free(backing);
+
+    var kh = dsos.kernel_heap.KernelHeap.init(backing);
+    const alloc = kh.allocator();
+
+    // Test high alignment (4096-byte page alignment)
+    const page = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 4096);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(page.ptr) % 4096);
+    @memset(page, 0xAB);
+
+    // Randomized alloc/resize/free stress test
+    var prng = std.Random.DefaultPrng.init(0xD505_2026);
+    const rand = prng.random();
+    var slots: [32]?[]u8 = @splat(null);
+
+    for (0..300) |_| {
+        const idx = rand.uintLessThan(usize, slots.len);
+        if (slots[idx]) |slice| {
+            if (rand.boolean()) {
+                // Resize/realloc
+                const new_len = rand.intRangeAtMost(usize, 1, 2048);
+                slots[idx] = try alloc.realloc(slice, new_len);
+                @memset(slots[idx].?, @truncate(idx));
+            } else {
+                alloc.free(slice);
+                slots[idx] = null;
+            }
+        } else {
+            const len = rand.intRangeAtMost(usize, 1, 2048);
+            const slice = try alloc.alloc(u8, len);
+            @memset(slice, @truncate(idx));
+            slots[idx] = slice;
+        }
+    }
+
+    // Free everything and verify 100% coalescing & reclamation
+    for (&slots) |*s| {
+        if (s.*) |slice| {
+            alloc.free(slice);
+            s.* = null;
+        }
+    }
+    alloc.free(page);
+    try std.testing.expectEqual(@as(usize, 0), kh.usedBytes());
+
+    // After full coalescing, a single large 200 KiB allocation must succeed
+    const big = try alloc.alloc(u8, 200 * 1024);
+    alloc.free(big);
+    try std.testing.expectEqual(@as(usize, 0), kh.usedBytes());
+}

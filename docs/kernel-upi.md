@@ -36,11 +36,15 @@ Terminal I/O is itself an explicit capability (`src/protocols/uconi/v1.zig`, `sr
 - `WRITE (1)`: writes bytes to the console (requires `write` right).
 - `READ_LINE (2)`: asynchronously reads a line (requires `read` right).
 
-`src/guest/apps/dsh.zig` compiles to `zig-out/bin/dsh.wasm` and runs as a sandboxed Wasm service inside the kernel. Boot into the live interactive shell with:
+`src/guest/apps/dsh.zig` compiles to `zig-out/bin/dsh.wasm` and runs as a sandboxed Wasm service inside the kernel — both on host (`dsos-boot`) and bare-metal `aarch64` QEMU (see [bare-metal-aarch64.md](bare-metal-aarch64.md)). Boot into the live interactive shell with:
 
 ```sh
+# Hosted mode (macOS / Linux)
 zig build
 ./zig-out/bin/dsos-boot
+
+# Bare-metal aarch64 mode (QEMU virt / Apple Silicon HVF)
+zig build run-qemu          # or: zig build run-qemu -Dhvf=true
 ```
 
 Example session inside `dsh.wasm`:
