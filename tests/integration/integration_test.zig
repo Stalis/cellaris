@@ -171,3 +171,40 @@ test "integration: service termination during outstanding operation does not han
     // outcome becomes outcome_unknown.
     try std.testing.expectEqual(dsos.client_rt.Outcome.outcome_unknown, outcome);
 }
+
+test "integration: sandboxed Wasm guest talks to separate-process RAMFS over TCP" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = try spawnServer(gpa, io, "tcp:127.0.0.1:0#1", &.{});
+    defer {
+        server.stop(io);
+        gpa.free(server.uri);
+    }
+
+    const wasm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, build_options.ufsi_app_wasm_path, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(wasm_bytes);
+
+    const ep = try transport.Endpoint.parse(server.uri, 1);
+    const conn = try dsos.client_rt.Connection.connect(gpa, io, ep, .{});
+    defer conn.close();
+
+    var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+    defer host_env.deinit();
+    _ = try host_env.grantCapability(.{
+        .interface = dsos.ufsi.interface_id,
+        .interface_version = dsos.ufsi.version,
+        .target = .{ .connection = conn },
+    });
+
+    const res = try dsos.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, host_env.capturedLogs(), "Wasm guest completed successfully!") != null);
+
+    // Independently verify from a native client that the Wasm guest wrote the file on the remote daemon.
+    var verifier = try ufsi_client.Client.connect(gpa, io, ep, .{});
+    defer verifier.closeClient();
+    const content = try verifier.readFile(gpa, "/wasm-hello.txt", 1024, .none);
+    defer gpa.free(content);
+    try std.testing.expectEqualStrings("Hello from sandboxed DSOS WebAssembly guest!", content);
+}

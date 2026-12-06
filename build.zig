@@ -46,12 +46,92 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(demo_exe);
 
-    // Test runner options: supply path to built server executable
+    // Sandboxed Wasm executor binary
+    const exec_exe = b.addExecutable(.{
+        .name = "dsos-exec",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/demos/dsos_exec.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "service_kernel_project", .module = dsos_mod },
+            },
+        }),
+    });
+    b.installArtifact(exec_exe);
+
+    // WebAssembly guest target (freestanding: NO WASI, NO POSIX, DSOS ABI only)
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_protocols_mod = b.createModule(.{
+        .root_source_file = b.path("src/protocols/root.zig"),
+        .target = wasm_target,
+        .optimize = .ReleaseSmall,
+    });
+    const guest_sdk_mod = b.createModule(.{
+        .root_source_file = b.path("src/guest/dsos.zig"),
+        .target = wasm_target,
+        .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "protocols", .module = wasm_protocols_mod },
+        },
+    });
+
+    const ufsi_guest_wasm = b.addExecutable(.{
+        .name = "ufsi-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/ufsi_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    ufsi_guest_wasm.entry = .disabled;
+    ufsi_guest_wasm.rdynamic = true;
+    b.installArtifact(ufsi_guest_wasm);
+
+    const rogue_guest_wasm = b.addExecutable(.{
+        .name = "rogue-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/rogue_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    rogue_guest_wasm.entry = .disabled;
+    rogue_guest_wasm.rdynamic = true;
+
+    // Test runner options: supply paths to built binaries and guest wasm modules
     const test_options = b.addOptions();
     test_options.addOptionPath("server_exe_path", server_exe.getEmittedBin());
+    test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 
-    // Test step
-    const test_step = b.step("test", "Run all unit, protocol, runtime, and integration tests");
+    const test_options_mod = test_options.createModule();
+
+    // Dedicated Wasm sandbox test step (runs cleanly without sockets)
+    const wasm_test_step = b.step("test-wasm", "Run WebAssembly parser, verifier, sandbox, and guest tests");
+    const wasm_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/exec/wasm_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "dsos", .module = dsos_internal_mod },
+                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "build_options", .module = test_options_mod },
+            },
+        }),
+    });
+    const run_wasm_test = b.addRunArtifact(wasm_test);
+    wasm_test_step.dependOn(&run_wasm_test.step);
+
+    // Full test step
+    const test_step = b.step("test", "Run all unit, protocol, runtime, wasm, and integration tests");
 
     const test_roots = [_][]const u8{
         "src/root.zig",
@@ -59,6 +139,7 @@ pub fn build(b: *std.Build) void {
         "tests/protocol/ufsi_test.zig",
         "tests/protocol/ufsi_fs_test.zig",
         "tests/runtime/runtime_test.zig",
+        "tests/exec/wasm_test.zig",
         "tests/integration/integration_test.zig",
     };
 
@@ -71,7 +152,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "dsos", .module = dsos_internal_mod },
                     .{ .name = "service_kernel_project", .module = dsos_mod },
-                    .{ .name = "build_options", .module = test_options.createModule() },
+                    .{ .name = "build_options", .module = test_options_mod },
                 },
             }),
         });

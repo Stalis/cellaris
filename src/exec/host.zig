@@ -1,0 +1,463 @@
+//! Layer E — DSOS Guest Host Environment & Capability ABI (engine-agnostic).
+//!
+//! Defines the ONLY interface through which untrusted guest programs (Wasm
+//! modules today, custom DSOS bytecode tomorrow) can interact with the system.
+//!
+//! Security properties:
+//! * Guests cannot open sockets, files, or issue OS syscalls.
+//! * Guests cannot forge EndpointIds or InterfaceIds: every operation targets
+//!   an explicit `CapId` granted by the host at launch, and the host fills in
+//!   `interface` and `interface_version` from the capability itself.
+//! * All guest memory accesses are strictly bounds-checked against `guest_mem`.
+//! * Pending operations and log output are explicitly bounded.
+const std = @import("std");
+const Io = std.Io;
+const wire = @import("../protocols/core/wire.zig");
+const client_rt = @import("../runtime/client.zig");
+
+pub const host_module_name = "dsos";
+
+/// Negative status codes returned by DSOS hostcalls. `0` means success.
+pub const AbiStatus = enum(i32) {
+    ok = 0,
+    invalid_cap = -1,
+    invalid_memory = -2,
+    payload_too_large = -3,
+    too_many_outstanding = -4,
+    disconnected = -5,
+    timeout = -6,
+    canceled = -7,
+    unknown_operation = -8,
+    buffer_too_small = -9,
+    no_operations = -10,
+    log_disabled = -11,
+    internal_error = -12,
+};
+
+pub const OutcomeKind = enum(u32) {
+    completed = 0,
+    failed = 1,
+    outcome_unknown = 2,
+};
+
+/// Canonical state values returned by `dsos.poll` (non-negative).
+pub const PollState = enum(i32) {
+    pending_submission = 1,
+    submitted = 2,
+    accepted = 3,
+    completed = 4,
+    failed = 5,
+    cancelled = 6,
+    outcome_unknown = 7,
+
+    pub fn fromClientState(s: client_rt.State) ?PollState {
+        return switch (s) {
+            .free => null,
+            .pending_submission => .pending_submission,
+            .submitted => .submitted,
+            .accepted => .accepted,
+            .completed => .completed,
+            .failed => .failed,
+            .cancelled => .cancelled,
+            .outcome_unknown => .outcome_unknown,
+        };
+    }
+};
+
+/// Complete set of host functions exported under module `"dsos"`.
+/// No other host imports are permitted by the DSOS loader.
+pub const HostFn = enum(u8) {
+    cap_count,
+    cap_info,
+    submit,
+    poll,
+    wait,
+    wait_any,
+    abandon,
+    log,
+
+    pub fn name(f: HostFn) []const u8 {
+        return switch (f) {
+            .cap_count => "cap_count",
+            .cap_info => "cap_info",
+            .submit => "submit",
+            .poll => "poll",
+            .wait => "wait",
+            .wait_any => "wait_any",
+            .abandon => "abandon",
+            .log => "log",
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?HostFn {
+        const all = [_]HostFn{
+            .cap_count,
+            .cap_info,
+            .submit,
+            .poll,
+            .wait,
+            .wait_any,
+            .abandon,
+            .log,
+        };
+        for (all) |val| {
+            if (std.mem.eql(u8, s, val.name())) return val;
+        }
+        return null;
+    }
+};
+
+/// Type-erased in-process service endpoint (SIP-style local dispatch without sockets).
+/// Allows guests to talk to in-process DSOS services through the exact same
+/// wire payload and capability semantics as Unix/TCP connections.
+pub const LocalEndpoint = struct {
+    pub const DispatchFn = *const fn (ctx: *anyopaque, opcode: u16, payload: []const u8, out: []u8) wire.DispatchResult;
+
+    const Slot = struct {
+        used: bool = false,
+        id: wire.OperationId = 0,
+        reported: bool = false,
+        done_seq: u64 = 0,
+        kind: OutcomeKind = .completed,
+        error_code: wire.ErrorCode = .internal_error,
+        payload: []u8 = &.{},
+    };
+
+    gpa: std.mem.Allocator,
+    ctx: *anyopaque,
+    dispatch_fn: DispatchFn,
+    slots: []Slot,
+    next_seq: u64 = 1,
+    done_counter: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, ctx: *anyopaque, dispatch_fn: DispatchFn, max_outstanding: u16) !LocalEndpoint {
+        std.debug.assert(max_outstanding > 0);
+        const slots = try gpa.alloc(Slot, max_outstanding);
+        @memset(slots, .{});
+        return .{
+            .gpa = gpa,
+            .ctx = ctx,
+            .dispatch_fn = dispatch_fn,
+            .slots = slots,
+        };
+    }
+
+    pub fn deinit(self: *LocalEndpoint) void {
+        for (self.slots) |*s| {
+            if (s.payload.len > 0) self.gpa.free(s.payload);
+        }
+        self.gpa.free(self.slots);
+        self.* = undefined;
+    }
+
+    pub fn submit(self: *LocalEndpoint, opcode: u16, payload: []const u8) client_rt.SubmitError!wire.OperationId {
+        if (payload.len > wire.max_payload_len) return error.PayloadTooLarge;
+        const idx = for (self.slots, 0..) |s, i| {
+            if (!s.used) break i;
+        } else return error.TooManyOutstanding;
+
+        const id: wire.OperationId = (self.next_seq << 16) | idx;
+        self.next_seq += 1;
+
+        var out_buf: [wire.max_payload_len]u8 = undefined;
+        const res = self.dispatch_fn(self.ctx, opcode, payload, &out_buf);
+
+        self.done_counter += 1;
+        switch (res) {
+            .completion => |bytes| {
+                const owned = self.gpa.dupe(u8, bytes) catch return error.TooManyOutstanding;
+                self.slots[idx] = .{
+                    .used = true,
+                    .id = id,
+                    .done_seq = self.done_counter,
+                    .kind = .completed,
+                    .payload = owned,
+                };
+            },
+            .failure => |code| {
+                self.slots[idx] = .{
+                    .used = true,
+                    .id = id,
+                    .done_seq = self.done_counter,
+                    .kind = .failed,
+                    .error_code = code,
+                };
+            },
+        }
+        return id;
+    }
+
+    pub fn poll(self: *LocalEndpoint, id: wire.OperationId) ?PollState {
+        const slot = self.lookup(id) orelse return null;
+        return switch (slot.kind) {
+            .completed => .completed,
+            .failed => .failed,
+            .outcome_unknown => .outcome_unknown,
+        };
+    }
+
+    pub fn wait(self: *LocalEndpoint, id: wire.OperationId) client_rt.WaitError!client_rt.Outcome {
+        const slot = self.lookup(id) orelse return error.UnknownOperation;
+        const outcome: client_rt.Outcome = switch (slot.kind) {
+            .completed => .{ .completed = .{ .payload = slot.payload } },
+            .failed => .{ .failed = .{ .code = slot.error_code, .accepted = true } },
+            .outcome_unknown => .outcome_unknown,
+        };
+        slot.payload = &.{};
+        slot.* = .{};
+        return outcome;
+    }
+
+    pub fn waitAny(self: *LocalEndpoint) error{NoOperations}!wire.OperationId {
+        var best: ?*Slot = null;
+        for (self.slots) |*s| {
+            if (!s.used or s.reported) continue;
+            if (best == null or s.done_seq < best.?.done_seq) best = s;
+        }
+        if (best) |s| {
+            s.reported = true;
+            return s.id;
+        }
+        return error.NoOperations;
+    }
+
+    pub fn abandon(self: *LocalEndpoint, id: wire.OperationId) void {
+        const slot = self.lookup(id) orelse return;
+        if (slot.payload.len > 0) self.gpa.free(slot.payload);
+        slot.* = .{};
+    }
+
+    fn lookup(self: *LocalEndpoint, id: wire.OperationId) ?*Slot {
+        const idx: usize = @intCast(id & 0xffff);
+        if (idx >= self.slots.len) return null;
+        const slot = &self.slots[idx];
+        if (!slot.used or slot.id != id) return null;
+        return slot;
+    }
+};
+
+pub const CapTarget = union(enum) {
+    connection: *client_rt.Connection,
+    local: *LocalEndpoint,
+};
+
+pub const Capability = struct {
+    interface: wire.InterfaceId,
+    interface_version: u16,
+    target: CapTarget,
+};
+
+pub const HostOptions = struct {
+    log_enabled: bool = true,
+    log_max_bytes: usize = 64 * 1024,
+    log_writer: ?*Io.Writer = null,
+};
+
+pub const Host = struct {
+    gpa: std.mem.Allocator,
+    options: HostOptions,
+    caps: std.ArrayListUnmanaged(Capability) = .empty,
+    log_buf: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, options: HostOptions) Host {
+        return .{ .gpa = gpa, .options = options };
+    }
+
+    pub fn deinit(self: *Host) void {
+        self.caps.deinit(self.gpa);
+        self.log_buf.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// Grants a new capability to the guest. Returns its 1-based CapId.
+    pub fn grantCapability(self: *Host, cap: Capability) !u32 {
+        try self.caps.append(self.gpa, cap);
+        return @intCast(self.caps.items.len);
+    }
+
+    pub fn capturedLogs(self: *const Host) []const u8 {
+        return self.log_buf.items;
+    }
+
+    fn getCap(self: *Host, cap_id: i32) ?*Capability {
+        if (cap_id <= 0) return null;
+        const idx: usize = @intCast(cap_id - 1);
+        if (idx >= self.caps.items.len) return null;
+        return &self.caps.items[idx];
+    }
+
+    fn sliceGuest(guest_mem: []u8, ptr: i32, len: i32) ?[]u8 {
+        if (ptr < 0 or len < 0) return null;
+        const start: usize = @intCast(ptr);
+        const size: usize = @intCast(len);
+        if (start > guest_mem.len or size > guest_mem.len - start) return null;
+        return guest_mem[start..][0..size];
+    }
+
+    /// `dsos.cap_count() -> i32`
+    pub fn capCount(self: *const Host) i32 {
+        return @intCast(self.caps.items.len);
+    }
+
+    /// `dsos.cap_info(cap_id: i32, out_ptr: i32) -> i32`
+    /// Writes 8 bytes: `[interface_id: u16, interface_version: u16, reserved: u32]` (little-endian).
+    pub fn capInfo(self: *Host, guest_mem: []u8, cap_id: i32, out_ptr: i32) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const out = sliceGuest(guest_mem, out_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        std.mem.writeInt(u16, out[0..2], @intFromEnum(cap.interface), .little);
+        std.mem.writeInt(u16, out[2..4], cap.interface_version, .little);
+        std.mem.writeInt(u32, out[4..8], 0, .little);
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `dsos.submit(cap_id: i32, opcode: i32, req_ptr: i32, req_len: i32, out_op_id_ptr: i32) -> i32`
+    pub fn submit(
+        self: *Host,
+        guest_mem: []u8,
+        cap_id: i32,
+        opcode: i32,
+        req_ptr: i32,
+        req_len: i32,
+        out_op_id_ptr: i32,
+    ) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        if (opcode < 0 or opcode > std.math.maxInt(u16)) return @intFromEnum(AbiStatus.internal_error);
+        const req_slice = sliceGuest(guest_mem, req_ptr, req_len) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
+
+        const op_res = switch (cap.target) {
+            .connection => |conn| conn.submit(cap.interface, cap.interface_version, @intCast(opcode), req_slice),
+            .local => |loc| loc.submit(@intCast(opcode), req_slice),
+        };
+        const op_id = op_res catch |err| return @intFromEnum(switch (err) {
+            error.Disconnected => AbiStatus.disconnected,
+            error.TooManyOutstanding => AbiStatus.too_many_outstanding,
+            error.PayloadTooLarge => AbiStatus.payload_too_large,
+        });
+
+        std.mem.writeInt(u64, out_id[0..8], op_id, .little);
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `dsos.poll(cap_id: i32, op_id: i64) -> i32`
+    pub fn poll(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const op_id: wire.OperationId = @bitCast(op_id_raw);
+        const st: ?PollState = switch (cap.target) {
+            .connection => |conn| if (conn.poll(op_id)) |s| PollState.fromClientState(s) else null,
+            .local => |loc| loc.poll(op_id),
+        };
+        return if (st) |s| @intFromEnum(s) else @intFromEnum(AbiStatus.unknown_operation);
+    }
+
+    /// `dsos.wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: i32, out_buf_cap: i32, out_meta_ptr: i32) -> i32`
+    /// Writes 12 bytes to `out_meta_ptr`:
+    ///   [0..4]  u32 OutcomeKind (0=completed, 1=failed, 2=outcome_unknown)
+    ///   [4..8]  u32 payload_len (if completed) OR ErrorCode (if failed) OR 0
+    ///   [8..12] u32 accepted flag (1 if failed after acceptance, else 0)
+    pub fn wait(
+        self: *Host,
+        guest_mem: []u8,
+        cap_id: i32,
+        op_id_raw: i64,
+        timeout_ms: i64,
+        out_buf_ptr: i32,
+        out_buf_cap: i32,
+        out_meta_ptr: i32,
+    ) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const out_buf = sliceGuest(guest_mem, out_buf_ptr, out_buf_cap) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        const out_meta = sliceGuest(guest_mem, out_meta_ptr, 12) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        const op_id: wire.OperationId = @bitCast(op_id_raw);
+
+        const timeout: Io.Timeout = if (timeout_ms < 0)
+            .none
+        else
+            .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
+
+        const outcome = switch (cap.target) {
+            .connection => |conn| conn.wait(op_id, timeout),
+            .local => |loc| loc.wait(op_id),
+        } catch |err| return @intFromEnum(switch (err) {
+            error.Timeout => AbiStatus.timeout,
+            error.Canceled => AbiStatus.canceled,
+            error.UnknownOperation => AbiStatus.unknown_operation,
+        });
+
+        switch (outcome) {
+            .completed => |c| {
+                const payload_gpa = switch (cap.target) {
+                    .connection => |conn| conn.gpa,
+                    .local => |loc| loc.gpa,
+                };
+                defer c.deinit(payload_gpa);
+                std.mem.writeInt(u32, out_meta[0..4], @intFromEnum(OutcomeKind.completed), .little);
+                std.mem.writeInt(u32, out_meta[4..8], @intCast(c.payload.len), .little);
+                std.mem.writeInt(u32, out_meta[8..12], 1, .little);
+                if (c.payload.len > out_buf.len) return @intFromEnum(AbiStatus.buffer_too_small);
+                @memcpy(out_buf[0..c.payload.len], c.payload);
+            },
+            .failed => |f| {
+                std.mem.writeInt(u32, out_meta[0..4], @intFromEnum(OutcomeKind.failed), .little);
+                std.mem.writeInt(u32, out_meta[4..8], @intFromEnum(f.code), .little);
+                std.mem.writeInt(u32, out_meta[8..12], @intFromBool(f.accepted), .little);
+            },
+            .outcome_unknown => {
+                std.mem.writeInt(u32, out_meta[0..4], @intFromEnum(OutcomeKind.outcome_unknown), .little);
+                std.mem.writeInt(u32, out_meta[4..8], 0, .little);
+                std.mem.writeInt(u32, out_meta[8..12], 0, .little);
+            },
+        }
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `dsos.wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) -> i32`
+    pub fn waitAny(self: *Host, guest_mem: []u8, cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        const timeout: Io.Timeout = if (timeout_ms < 0)
+            .none
+        else
+            .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
+
+        const op_id = switch (cap.target) {
+            .connection => |conn| conn.waitAny(timeout) catch |err| return @intFromEnum(switch (err) {
+                error.Timeout => AbiStatus.timeout,
+                error.Canceled => AbiStatus.canceled,
+                error.UnknownOperation => AbiStatus.unknown_operation,
+                error.NoOperations => AbiStatus.no_operations,
+            }),
+            .local => |loc| loc.waitAny() catch return @intFromEnum(AbiStatus.no_operations),
+        };
+
+        std.mem.writeInt(u64, out_id[0..8], op_id, .little);
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `dsos.abandon(cap_id: i32, op_id: i64) -> i32`
+    pub fn abandon(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const op_id: wire.OperationId = @bitCast(op_id_raw);
+        switch (cap.target) {
+            .connection => |conn| conn.abandon(op_id),
+            .local => |loc| loc.abandon(op_id),
+        }
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `dsos.log(ptr: i32, len: i32) -> i32`
+    pub fn logMsg(self: *Host, guest_mem: []u8, ptr: i32, len: i32) i32 {
+        if (!self.options.log_enabled) return @intFromEnum(AbiStatus.log_disabled);
+        const msg = sliceGuest(guest_mem, ptr, len) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        if (self.options.log_writer) |w| {
+            w.writeAll(msg) catch {};
+            w.writeByte('\n') catch {};
+            w.flush() catch {};
+        }
+        if (self.log_buf.items.len + msg.len + 1 <= self.options.log_max_bytes) {
+            self.log_buf.appendSlice(self.gpa, msg) catch {};
+            self.log_buf.append(self.gpa, '\n') catch {};
+        }
+        return @intFromEnum(AbiStatus.ok);
+    }
+};
