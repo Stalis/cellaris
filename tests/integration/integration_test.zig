@@ -615,3 +615,65 @@ test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TC
     try std.testing.expectEqual(@as(i32, 0), stats.exit_code);
     try std.testing.expectEqual(@as(u32, 5), stats.goroutines_spawned);
 }
+
+test "integration: Kernel manages HTTP server as a supervised daemon service via UPI" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try dsos.kernel.Kernel.init(gpa, io, .{});
+    defer kern.deinit();
+
+    const http_wasm = try std.Io.Dir.cwd().readFileAlloc(io, build_options.http_server_wasm_path, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(http_wasm);
+    try kern.installModule("/http-server.wasm", http_wasm);
+
+    try kern.seedConfig("webd.host", "127.0.0.1");
+    try kern.seedConfig("webd.port", "0");
+    try kern.seedConfig("webd.title", "Kernel-Managed Daemon");
+    try kern.seedConfig("webd.max_requests", "0"); // run forever until UPI.STOP!
+
+    const sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .on_failure,
+        .fuel = 0, // unlimited lifetime fuel
+        .name = "webd",
+        .module_path = "/http-server.wasm",
+        .grants = &.{
+            .{ .interface = .ufsi, .rights = dsos.auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = dsos.auth.Rights.read_only, .scope = "webd." },
+            .{ .interface = .uni, .rights = dsos.auth.Rights.read_write, .scope = "tcp:127.0.0.1:" },
+        },
+    });
+
+    // Wait for daemon to bind ephemeral TCP port
+    var port: u16 = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        port = kern.getBoundPort(sid);
+        if (port != 0) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(port != 0);
+
+    // Hit the kernel-managed HTTP daemon with real TCP requests
+    {
+        const r1 = try httpGet(gpa, io, port, "/");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>Kernel-Managed Daemon</h1>") != null);
+    }
+    {
+        const r2 = try httpGet(gpa, io, port, "/api/info");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\"server\":\"Kernel-Managed Daemon\"") != null);
+    }
+
+    // Verify live kernel log capture while daemon is still running
+    const live_logs = try kern.copyLogs(gpa, sid);
+    defer gpa.free(live_logs);
+    try std.testing.expect(std.mem.indexOf(u8, live_logs, "GET /api/info") != null);
+
+    // Gracefully stop the long-lived daemon via kernel UPI.STOP
+    try kern.stopService(sid);
+    const wres = try kern.waitService(sid);
+    try std.testing.expectEqual(dsos.upi.ServiceState.killed, wres.state);
+}

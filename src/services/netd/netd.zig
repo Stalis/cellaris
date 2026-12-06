@@ -22,6 +22,8 @@ pub const Options = struct {
     max_pending_ops: u16 = 256,
     principal: ?auth.Principal = null,
     require_auth: bool = false,
+    /// Optional external atomic updated with the bound TCP port on `UNI.LISTEN`.
+    bound_port_sink: ?*std.atomic.Value(u16) = null,
 };
 
 const OpState = enum { free, pending, completed, failed, abandoned };
@@ -339,6 +341,7 @@ pub const NetService = struct {
 
                 const bound_port = srv.socket.address.getPort();
                 self.last_bound_port.store(bound_port, .release);
+                if (self.options.bound_port_sink) |sink| sink.store(bound_port, .release);
 
                 const ls = &self.listeners[l_idx];
                 ls.in_use = true;

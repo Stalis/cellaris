@@ -45,6 +45,8 @@ pub const InterfaceId = enum(u16) {
     uni = 4,
     /// Unified Configuration Interface (key-value config with scope auth).
     uci = 5,
+    /// Unified Process/Service Interface (kernel service manager).
+    upi = 6,
     _,
 };
 

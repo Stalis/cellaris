@@ -33,6 +33,8 @@ pub const SchedulerOptions = struct {
     /// Set false + pass `io` to use real wall-clock sleeps.
     virtual_clock: bool = true,
     io: ?Io = null,
+    /// Optional cooperative/preemptive stop signal set by the kernel on `UPI.STOP`.
+    stop_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const RunStats = struct {
@@ -46,6 +48,7 @@ pub const RunStats = struct {
 pub const ScheduleError = wasm_vm.TrapError || error{
     Deadlock,
     GoroutineTrapped,
+    Stopped,
 };
 
 const OpState = enum {
@@ -232,6 +235,9 @@ pub const Scheduler = struct {
         try self.run_queue.append(self.gpa, 1);
 
         while (true) {
+            if (self.options.stop_flag) |flag| {
+                if (flag.load(.acquire)) return error.Stopped;
+            }
             self.fireDueTimers();
             try self.wakeBlockedGoroutines();
 

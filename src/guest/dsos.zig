@@ -11,6 +11,7 @@ pub const ufsi = protocols.ufsi;
 pub const uti = protocols.uti;
 pub const uni = protocols.uni;
 pub const uci = protocols.uci;
+pub const upi = protocols.upi;
 
 pub const abi = struct {
     pub extern "dsos" fn cap_count() callconv(.c) i32;
@@ -519,5 +520,76 @@ pub const UniClient = struct {
         const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
         if (w.meta.kind == 1) return mapWireErr(w.meta.value);
         if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+};
+
+/// Freestanding UPI v1 client (Unified Process & Service Interface).
+pub const UpiClient = struct {
+    cap_id: i32,
+
+    pub fn discover() ?UpiClient {
+        const cap = findCapability(upi.interface_id, upi.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn spawn(self: UpiClient, req: upi.SpawnRequest) GuestError!upi.ServiceId {
+        var req_buf: [1024]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .spawn = req }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.spawn), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.spawn, w.payload) catch return error.ProtocolError;
+        return res.spawn;
+    }
+
+    pub fn list(self: UpiClient, out_buf: []u8) GuestError!upi.ServiceList {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.list), &.{});
+        const w = try waitRaw(self.cap_id, op_id, -1, out_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.list, w.payload) catch return error.ProtocolError;
+        return res.list;
+    }
+
+    pub fn wait(self: UpiClient, id: upi.ServiceId) GuestError!upi.WaitResult {
+        var req_buf: [16]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .wait = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.wait), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.wait, w.payload) catch return error.ProtocolError;
+        return res.wait;
+    }
+
+    pub fn stop(self: UpiClient, id: upi.ServiceId) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .stop = .{ .id = id } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.stop), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn logs(self: UpiClient, id: upi.ServiceId, offset: u32, out_buf: []u8) GuestError!upi.LogsResult {
+        var req_buf: [24]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .logs = .{
+            .id = id,
+            .offset = offset,
+            .max_len = @intCast(@min(out_buf.len, 4096)),
+        } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.logs), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.logs, w.payload) catch return error.ProtocolError;
+        const n = @min(res.logs.data.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.logs.data[0..n]);
+        return .{ .total_len = res.logs.total_len, .data = out_buf[0..n] };
     }
 };

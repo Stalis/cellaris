@@ -273,10 +273,17 @@ pub const Capability = struct {
     target: CapTarget,
 };
 
+pub const LogSink = struct {
+    ctx: *anyopaque,
+    writeFn: *const fn (ctx: *anyopaque, msg: []const u8) void,
+};
+
 pub const HostOptions = struct {
     log_enabled: bool = true,
     log_max_bytes: usize = 64 * 1024,
     log_writer: ?*Io.Writer = null,
+    /// Optional thread-safe log sink (used by Kernel service manager for live `UPI.LOGS`).
+    log_sink: ?LogSink = null,
 };
 
 pub const Host = struct {
@@ -578,6 +585,9 @@ pub const Host = struct {
     pub fn logMsg(self: *Host, guest_mem: []u8, ptr: i32, len: i32) i32 {
         if (!self.options.log_enabled) return @intFromEnum(AbiStatus.log_disabled);
         const msg = sliceGuest(guest_mem, ptr, len) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        if (self.options.log_sink) |sink| {
+            sink.writeFn(sink.ctx, msg);
+        }
         if (self.options.log_writer) |w| {
             w.writeAll(msg) catch {};
             w.writeByte('\n') catch {};

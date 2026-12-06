@@ -153,6 +153,21 @@ pub fn build(b: *std.Build) void {
     http_server_wasm.rdynamic = true;
     b.installArtifact(http_server_wasm);
 
+    const upi_guest_wasm = b.addExecutable(.{
+        .name = "upi-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/upi_app.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    upi_guest_wasm.entry = .disabled;
+    upi_guest_wasm.rdynamic = true;
+    b.installArtifact(upi_guest_wasm);
+
     const deadlock_guest_wasm = b.addExecutable(.{
         .name = "deadlock-app",
         .root_module = b.createModule(.{
@@ -186,17 +201,19 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm.getEmittedBin());
     test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
     test_options.addOptionPath("http_server_wasm_path", http_server_wasm.getEmittedBin());
+    test_options.addOptionPath("upi_app_wasm_path", upi_guest_wasm.getEmittedBin());
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 
     const test_options_mod = test_options.createModule();
 
-    // Dedicated sandbox-friendly test step (Wasm + Auth + UCI + UTI, no sockets required)
-    const wasm_test_step = b.step("test-wasm", "Run WebAssembly, Auth, UCI, and UTI goroutine tests (no sockets)");
+    // Dedicated sandbox-friendly test step (Wasm + Auth + UCI + UTI + Kernel/UPI, no sockets required)
+    const wasm_test_step = b.step("test-wasm", "Run WebAssembly, Auth, UCI, UTI, and Kernel UPI tests (no sockets)");
     for ([_][]const u8{
         "tests/protocol/auth_uci_test.zig",
         "tests/exec/wasm_test.zig",
         "tests/exec/uti_test.zig",
+        "tests/kernel/kernel_test.zig",
     }) |root_path| {
         const t = b.addTest(.{
             .root_module = b.createModule(.{
@@ -226,6 +243,7 @@ pub fn build(b: *std.Build) void {
         "tests/runtime/runtime_test.zig",
         "tests/exec/wasm_test.zig",
         "tests/exec/uti_test.zig",
+        "tests/kernel/kernel_test.zig",
         "tests/integration/integration_test.zig",
     };
 
