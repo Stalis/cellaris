@@ -8,10 +8,16 @@
 //!         ok : eof u8 | data_ref
 //!   WRITE req: handle u64 | offset u64 | data_ref
 //!         ok : written u32
-//!   CLOSE req: handle u64
-//!         ok : (empty)
-//!   STAT  req: path_len u16 | path
-//!         ok : exists u8 | kind u8 | size u64
+//!   CLOSE  req: handle u64
+//!          ok : (empty)
+//!   STAT   req: path_len u16 | path
+//!          ok : exists u8 | kind u8 | size u64
+//!   LIST   req: prefix_len u16 | prefix (empty or "/" lists all)
+//!          ok : count u16 | [kind u8 | size u64 | path_len u16 | path]*
+//!   REMOVE req: path_len u16 | path
+//!          ok : (empty)
+//!   RENAME req: old_path_len u16 | old_path | new_path_len u16 | new_path
+//!          ok : (empty)
 //!
 //!   data_ref: kind u8 | len u32 | bytes   (only kind=inline_bytes in v1)
 const std = @import("std");
@@ -23,6 +29,7 @@ pub const version: u16 = 1;
 pub const max_path_len = 255;
 /// Largest READ/WRITE chunk carried inline in one message.
 pub const max_io_len: u32 = 32 * 1024;
+pub const max_list_entries: u16 = 256;
 
 pub const Opcode = enum(u16) {
     open = 1,
@@ -30,6 +37,9 @@ pub const Opcode = enum(u16) {
     write = 3,
     close = 4,
     stat = 5,
+    list = 6,
+    remove = 7,
+    rename = 8,
 };
 
 pub const AccessMode = enum(u8) {
@@ -77,12 +87,43 @@ pub const Stat = struct {
     size: u64,
 };
 
+pub const DirEntry = struct {
+    kind: FileKind,
+    size: u64,
+    path: []const u8,
+};
+
+/// Zero-allocation iterator over encoded directory entries returned by `LIST`.
+pub const DirList = struct {
+    count: u16,
+    raw_entries: []const u8,
+
+    pub const Iterator = struct {
+        d: wire.Decoder,
+        remaining: u16,
+
+        pub fn next(self: *Iterator) ?DirEntry {
+            if (self.remaining == 0) return null;
+            const entry = decodeDirEntry(&self.d) catch return null;
+            self.remaining -= 1;
+            return entry;
+        }
+    };
+
+    pub fn iterator(self: DirList) Iterator {
+        return .{ .d = .{ .bytes = self.raw_entries }, .remaining = self.count };
+    }
+};
+
 pub const Request = union(Opcode) {
     open: struct { path: []const u8, mode: AccessMode, flags: OpenFlags = .{} },
     read: struct { handle: FileHandle, offset: u64, length: u32 },
     write: struct { handle: FileHandle, offset: u64, data: []const u8 },
     close: struct { handle: FileHandle },
     stat: struct { path: []const u8 },
+    list: struct { prefix: []const u8 = "" },
+    remove: struct { path: []const u8 },
+    rename: struct { old_path: []const u8, new_path: []const u8 },
 };
 
 pub const Result = union(Opcode) {
@@ -91,6 +132,9 @@ pub const Result = union(Opcode) {
     write: u32,
     close: void,
     stat: Stat,
+    list: DirList,
+    remove: void,
+    rename: void,
 };
 
 /// Errors a decoder can report; each maps 1:1 onto a wire `ErrorCode`.
@@ -136,6 +180,12 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
         },
         .close => |r| try e.int(u64, @intFromEnum(r.handle)),
         .stat => |r| try encodePath(&e, r.path),
+        .list => |r| try encodePath(&e, r.prefix),
+        .remove => |r| try encodePath(&e, r.path),
+        .rename => |r| {
+            try encodePath(&e, r.old_path);
+            try encodePath(&e, r.new_path);
+        },
     }
     return e.written();
 }
@@ -166,9 +216,34 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!Request {
         },
         .close => .{ .close = .{ .handle = try decodeHandle(&d) } },
         .stat => .{ .stat = .{ .path = try decodePath(&d) } },
+        .list => blk: {
+            const len = try d.int(u16);
+            const prefix = try d.take(len);
+            if (!validPrefix(prefix)) return error.InvalidArgument;
+            break :blk .{ .list = .{ .prefix = prefix } };
+        },
+        .remove => .{ .remove = .{ .path = try decodePath(&d) } },
+        .rename => blk: {
+            const old_path = try decodePath(&d);
+            const new_path = try decodePath(&d);
+            break :blk .{ .rename = .{ .old_path = old_path, .new_path = new_path } };
+        },
     };
     try d.finish();
     return req;
+}
+
+pub fn encodeDirEntry(e: *wire.Encoder, entry: DirEntry) wire.Encoder.Error!void {
+    try e.int(u8, @intFromEnum(entry.kind));
+    try e.int(u64, entry.size);
+    try encodePath(e, entry.path);
+}
+
+pub fn decodeDirEntry(d: *wire.Decoder) DecodeError!DirEntry {
+    const kind = std.enums.fromInt(FileKind, try d.int(u8)) orelse return error.Malformed;
+    const size = try d.int(u64);
+    const path = try decodePath(d);
+    return .{ .kind = kind, .size = size, .path = path };
 }
 
 pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
@@ -186,6 +261,12 @@ pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u8, @intFromEnum(s.kind));
             try e.int(u64, s.size);
         },
+        .list => |l| {
+            try e.int(u16, l.count);
+            try e.bytes(l.raw_entries);
+        },
+        .remove => {},
+        .rename => {},
     }
     return e.written();
 }
@@ -206,6 +287,17 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
             const kind = std.enums.fromInt(FileKind, try d.int(u8)) orelse return error.Malformed;
             break :blk .{ .stat = .{ .exists = exists, .kind = kind, .size = try d.int(u64) } };
         },
+        .list => blk: {
+            const count = try d.int(u16);
+            const start_pos = d.pos;
+            var i: u16 = 0;
+            while (i < count) : (i += 1) {
+                _ = try decodeDirEntry(&d);
+            }
+            break :blk .{ .list = .{ .count = count, .raw_entries = d.bytes[start_pos..d.pos] } };
+        },
+        .remove => .remove,
+        .rename => .rename,
     };
     try d.finish();
     return res;
@@ -216,6 +308,13 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
 pub fn validPath(path: []const u8) bool {
     if (path.len < 2 or path.len > max_path_len or path[0] != '/') return false;
     return std.mem.findAny(u8, path[1..], "/\x00") == null;
+}
+
+/// Prefix for `LIST`: empty `""`, `"/"`, or a valid flat path prefix without NUL or interior `/`.
+pub fn validPrefix(prefix: []const u8) bool {
+    if (prefix.len == 0) return true;
+    if (prefix.len > max_path_len or prefix[0] != '/') return false;
+    return std.mem.findAny(u8, prefix[1..], "/\x00") == null;
 }
 
 fn encodePath(e: *wire.Encoder, path: []const u8) wire.Encoder.Error!void {
@@ -284,6 +383,12 @@ pub fn dispatch(
         .write => |r| if (impl.write(session, r.handle, r.offset, r.data)) |n| .{ .write = n } else |e| e,
         .close => |r| if (impl.close(session, r.handle)) |_| .close else |e| e,
         .stat => |r| .{ .stat = impl.stat(r.path) },
+        .list => |r| {
+            const bytes = impl.listEncoded(r.prefix, out) catch |err| return .{ .failure = implErrorCode(err) };
+            return .{ .completion = bytes };
+        },
+        .remove => |r| if (impl.remove(r.path)) |_| .remove else |e| e,
+        .rename => |r| if (impl.rename(r.old_path, r.new_path)) |_| .rename else |e| e,
     };
     const ok = res catch |err| return .{ .failure = implErrorCode(err) };
     const bytes = encodeResult(ok, out) catch return .{ .failure = .internal_error };

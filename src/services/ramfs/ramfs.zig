@@ -3,15 +3,12 @@
 //! Features:
 //! * Pure filesystem logic; independent of sockets, TCP, or wire framing.
 //! * Flat path namespace (validated by `ufsi.validPath`).
+//! * Supports OPEN, READ, WRITE, CLOSE, STAT, LIST, REMOVE, RENAME.
 //! * Per-connection session state: open file descriptor table.
-//! * Concurrency:
-//!   - `namespace_mutex` protects the file map, file creation, and byte totals.
-//!   - Per-file `Io.RwLock` serializes concurrent readers vs writers.
-//!   - Per-session `mutex` protects descriptor allocation and lookup so
-//!     concurrent operations on the same connection do not race.
-//! * Descriptors are opaque `u64`: (generation << 16) | slot_index. Reused
-//!   slots reject stale handles without collisions. Zero is never valid.
-//! * Clean EOF: reads at or past size return 0 bytes and eof=true.
+//! * Reference-counted `File` objects so `REMOVE` while open stays memory-safe
+//!   until the last open handle closes (POSIX-style unlink semantics).
+//! * Consistent lock order: `namespace_mutex` -> `file.rwlock`; `total_bytes`
+//!   is atomic so `write()` never inverts lock ordering.
 const std = @import("std");
 const Io = std.Io;
 const wire = @import("../../protocols/core/wire.zig");
@@ -29,6 +26,7 @@ pub const Options = struct {
 
 pub const File = struct {
     rwlock: Io.RwLock = .init,
+    refcount: std.atomic.Value(u32) = .init(1),
     path: []const u8,
     data: std.ArrayListUnmanaged(u8) = .empty,
 };
@@ -50,7 +48,8 @@ pub const RamFs = struct {
     options: Options,
     namespace_mutex: Io.Mutex = .init,
     files: std.StringHashMapUnmanaged(*File) = .empty,
-    total_bytes: usize = 0,
+    total_bytes: std.atomic.Value(usize) = .init(0),
+
     pub const interface = ufsi.interface_id;
     pub const interface_version = ufsi.version;
     pub const Session = SessionState;
@@ -62,9 +61,7 @@ pub const RamFs = struct {
     pub fn deinit(fs: *RamFs) void {
         var it = fs.files.valueIterator();
         while (it.next()) |f| {
-            f.*.data.deinit(fs.gpa);
-            fs.gpa.free(f.*.path);
-            fs.gpa.destroy(f.*);
+            fs.releaseFile(f.*);
         }
         fs.files.deinit(fs.gpa);
         fs.* = undefined;
@@ -77,8 +74,24 @@ pub const RamFs = struct {
     }
 
     pub fn deinitSession(fs: *RamFs, session: *Session) void {
+        for (session.slots) |*s| {
+            if (s.file) |f| {
+                fs.releaseFile(f);
+                s.file = null;
+            }
+        }
         fs.gpa.free(session.slots);
         session.* = undefined;
+    }
+
+    fn releaseFile(fs: *RamFs, f: *File) void {
+        if (f.refcount.fetchSub(1, .release) == 1) {
+            _ = f.refcount.load(.acquire);
+            _ = fs.total_bytes.fetchSub(f.data.items.len, .monotonic);
+            f.data.deinit(fs.gpa);
+            fs.gpa.free(f.path);
+            fs.gpa.destroy(f);
+        }
     }
 
     /// Service runtime handler entry point.
@@ -126,7 +139,7 @@ pub const RamFs = struct {
         if (flags.truncate and mode.canWrite()) {
             f.rwlock.lockUncancelable(io);
             defer f.rwlock.unlock(io);
-            fs.total_bytes -= f.data.items.len;
+            _ = fs.total_bytes.fetchSub(f.data.items.len, .monotonic);
             f.data.shrinkRetainingCapacity(0);
         }
 
@@ -136,6 +149,7 @@ pub const RamFs = struct {
             if (s.file == null) break i;
         } else return error.ResourceExhausted;
 
+        _ = f.refcount.fetchAdd(1, .monotonic);
         const slot = &session.slots[idx];
         slot.file = f;
         slot.mode = mode;
@@ -163,7 +177,9 @@ pub const RamFs = struct {
             return error.PermissionDenied;
         }
         const file = slot.file.?;
+        _ = file.refcount.fetchAdd(1, .monotonic);
         session.mutex.unlock(io);
+        defer fs.releaseFile(file);
 
         file.rwlock.lockSharedUncancelable(io);
         defer file.rwlock.unlockShared(io);
@@ -195,7 +211,9 @@ pub const RamFs = struct {
             return error.PermissionDenied;
         }
         const file = slot.file.?;
+        _ = file.refcount.fetchAdd(1, .monotonic);
         session.mutex.unlock(io);
+        defer fs.releaseFile(file);
 
         file.rwlock.lockUncancelable(io);
         defer file.rwlock.unlock(io);
@@ -203,20 +221,16 @@ pub const RamFs = struct {
         // No sparse holes.
         if (offset > file.data.items.len) return error.InvalidOffset;
         const new_end = offset + data.len;
+        if (new_end > fs.options.max_file_size) return error.ResourceExhausted;
         const growth: usize = if (new_end > file.data.items.len) new_end - file.data.items.len else 0;
         if (growth > 0) {
-            fs.namespace_mutex.lockUncancelable(io);
-            const total = fs.total_bytes + growth;
-            if (total > fs.options.max_total_bytes) {
-                fs.namespace_mutex.unlock(io);
+            const prev_total = fs.total_bytes.fetchAdd(growth, .monotonic);
+            if (prev_total + growth > fs.options.max_total_bytes) {
+                _ = fs.total_bytes.fetchSub(growth, .monotonic);
                 return error.ResourceExhausted;
             }
-            fs.total_bytes = total;
-            fs.namespace_mutex.unlock(io);
             file.data.resize(fs.gpa, new_end) catch {
-                fs.namespace_mutex.lockUncancelable(io);
-                fs.total_bytes -= growth;
-                fs.namespace_mutex.unlock(io);
+                _ = fs.total_bytes.fetchSub(growth, .monotonic);
                 return error.ResourceExhausted;
             };
         }
@@ -227,10 +241,15 @@ pub const RamFs = struct {
     pub fn close(fs: *RamFs, session: *Session, handle_val: ufsi.FileHandle) ufsi.ImplError!void {
         const io = fs.io;
         session.mutex.lockUncancelable(io);
-        defer session.mutex.unlock(io);
-        const slot = fs.lookupSlot(session, handle_val) orelse return error.InvalidHandle;
+        const slot = fs.lookupSlot(session, handle_val) orelse {
+            session.mutex.unlock(io);
+            return error.InvalidHandle;
+        };
+        const file = slot.file.?;
         slot.file = null;
         slot.generation +%= 1;
+        session.mutex.unlock(io);
+        fs.releaseFile(file);
     }
 
     fn lookupSlot(fs: *const RamFs, session: *Session, handle_val: ufsi.FileHandle) ?*HandleSlot {
@@ -250,6 +269,77 @@ pub const RamFs = struct {
         fs.namespace_mutex.lockUncancelable(fs.io);
         defer fs.namespace_mutex.unlock(fs.io);
         const f = fs.files.get(path) orelse return .{ .exists = false, .kind = .none, .size = 0 };
+        f.rwlock.lockSharedUncancelable(fs.io);
+        defer f.rwlock.unlockShared(fs.io);
         return .{ .exists = true, .kind = .regular, .size = f.data.items.len };
+    }
+
+    pub fn listEncoded(fs: *RamFs, prefix: []const u8, out: []u8) ufsi.ImplError![]u8 {
+        fs.namespace_mutex.lockUncancelable(fs.io);
+        defer fs.namespace_mutex.unlock(fs.io);
+
+        var entries: [ufsi.max_list_entries]ufsi.DirEntry = undefined;
+        var count: usize = 0;
+
+        var it = fs.files.iterator();
+        while (it.next()) |kv| {
+            const path = kv.key_ptr.*;
+            if (prefix.len == 0 or std.mem.startsWith(u8, path, prefix)) {
+                if (count >= ufsi.max_list_entries) return error.ResourceExhausted;
+                const f = kv.value_ptr.*;
+                f.rwlock.lockSharedUncancelable(fs.io);
+                const size = f.data.items.len;
+                f.rwlock.unlockShared(fs.io);
+                entries[count] = .{ .kind = .regular, .size = size, .path = path };
+                count += 1;
+            }
+        }
+
+        std.mem.sort(ufsi.DirEntry, entries[0..count], {}, lessThanEntry);
+
+        var e: wire.Encoder = .{ .buf = out };
+        e.int(u16, @intCast(count)) catch return error.ResourceExhausted;
+        for (entries[0..count]) |ent| {
+            ufsi.encodeDirEntry(&e, ent) catch return error.ResourceExhausted;
+        }
+        return e.written();
+    }
+
+    pub fn remove(fs: *RamFs, path: []const u8) ufsi.ImplError!void {
+        fs.namespace_mutex.lockUncancelable(fs.io);
+        const removed = fs.files.fetchRemove(path);
+        fs.namespace_mutex.unlock(fs.io);
+        if (removed) |kv| {
+            fs.releaseFile(kv.value);
+            return;
+        }
+        return error.NotFound;
+    }
+
+    pub fn rename(fs: *RamFs, old_path: []const u8, new_path: []const u8) ufsi.ImplError!void {
+        fs.namespace_mutex.lockUncancelable(fs.io);
+        defer fs.namespace_mutex.unlock(fs.io);
+
+        const old_file = fs.files.get(old_path) orelse return error.NotFound;
+        if (std.mem.eql(u8, old_path, new_path)) return;
+
+        const new_path_copy = fs.gpa.dupe(u8, new_path) catch return error.ResourceExhausted;
+        errdefer fs.gpa.free(new_path_copy);
+
+        // Ensure map has capacity before removing old key so failure cannot lose old_file.
+        fs.files.ensureUnusedCapacity(fs.gpa, 1) catch return error.ResourceExhausted;
+
+        _ = fs.files.remove(old_path);
+        if (fs.files.fetchRemove(new_path)) |replaced| {
+            fs.releaseFile(replaced.value);
+        }
+
+        fs.gpa.free(old_file.path);
+        old_file.path = new_path_copy;
+        fs.files.putAssumeCapacity(new_path_copy, old_file);
+    }
+
+    fn lessThanEntry(_: void, a: ufsi.DirEntry, b: ufsi.DirEntry) bool {
+        return std.mem.order(u8, a.path, b.path) == .lt;
     }
 };

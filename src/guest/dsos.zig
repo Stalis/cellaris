@@ -195,6 +195,37 @@ pub const UfsiClient = struct {
         if (w.meta.kind == 1) return mapWireErr(w.meta.value);
         if (w.meta.kind != 0) return error.OutcomeUnknown;
     }
+
+    pub fn list(self: UfsiClient, prefix: []const u8, out_buf: []u8) GuestError!ufsi.DirList {
+        var req_buf: [ufsi.max_path_len + 8]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .list = .{ .prefix = prefix } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(ufsi.Opcode.list), payload);
+        const w = try waitRaw(self.cap_id, op_id, -1, out_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = ufsi.decodeResult(.list, w.payload) catch return error.ProtocolError;
+        return res.list;
+    }
+
+    pub fn remove(self: UfsiClient, path: []const u8) GuestError!void {
+        var req_buf: [ufsi.max_path_len + 8]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .remove = .{ .path = path } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(ufsi.Opcode.remove), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn rename(self: UfsiClient, old_path: []const u8, new_path: []const u8) GuestError!void {
+        var req_buf: [ufsi.max_path_len * 2 + 16]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .rename = .{ .old_path = old_path, .new_path = new_path } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(ufsi.Opcode.rename), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
 };
 
 /// Freestanding UCI v1 client operating purely through a granted `CapId`.

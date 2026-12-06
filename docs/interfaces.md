@@ -106,6 +106,54 @@ Empty (0 bytes).
 
 ---
 
+### 2.6 LIST (Opcode = 6)
+
+**Request Payload:**
+```
++---------------------------------------+-------------------------------+
+| prefix_len (u16)                      | prefix bytes (N)              |
++---------------------------------------+-------------------------------+
+```
+`prefix` may be empty (`""`), `"/"`, or a flat path prefix (e.g. `"/app"`).
+
+**Completion Payload:**
+```
++---------------+-------------------------------------------------------+
+| count (u16)   | entries[count]: kind (u8) | size (u64) | path_len (u16) | path |
++---------------+-------------------------------------------------------+
+```
+Entries are sorted lexicographically by `path` (up to `256` entries).
+
+---
+
+### 2.7 REMOVE (Opcode = 7)
+
+**Request Payload:**
+```
++---------------------------------------+-------------------------------+
+| path_len (u16)                        | path bytes (N)                |
++---------------------------------------+-------------------------------+
+```
+
+**Completion Payload:**
+Empty (0 bytes). Unlinks the file from the namespace; any open handles remain valid until closed.
+
+---
+
+### 2.8 RENAME (Opcode = 8)
+
+**Request Payload:**
+```
++-------------------+-------------------+-------------------+-------------------+
+| old_path_len(u16) | old_path bytes    | new_path_len(u16) | new_path bytes    |
++-------------------+-------------------+-------------------+-------------------+
+```
+
+**Completion Payload:**
+Empty (0 bytes). Atomically renames `old_path` to `new_path`, replacing `new_path` if it already exists.
+
+---
+
 ## 3. Extensibility Model
 
 The protocol defines interface numbers and data reference kinds reserved for future system services:

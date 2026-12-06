@@ -190,9 +190,17 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         \\help
         \\caps
         \\ps
+        \\ls
+        \\ls /ufsi
+        \\touch /empty.txt
         \\write /greeting.txt Hello from dsh.wasm!
         \\cat /greeting.txt
-        \\stat /greeting.txt
+        \\cp /greeting.txt /copy.txt
+        \\mv /copy.txt /moved.txt
+        \\cat /moved.txt
+        \\stat /moved.txt
+        \\rm /moved.txt
+        \\stat /moved.txt
         \\cfg set demo.mode sandbox
         \\cfg get demo.mode
         \\cfg list demo.
@@ -247,11 +255,21 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
 
     try std.testing.expect(std.mem.indexOf(u8, out, "DSOS Service Shell (dsh.wasm)") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "kernel.uconi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/dsh.wasm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/ufsi-app.wasm") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Hello from dsh.wasm!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "exists=false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "demo.mode = sandbox") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Wasm guest completed successfully!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "UCI Wasm guest completed successfully!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "UTI goroutine Wasm guest completed successfully!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "fsjob") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "bye.") != null);
+
+    // Verify filesystem state after ls/touch/write/cp/mv/rm
+    const st_empty = kern.fs.stat("/empty.txt");
+    try std.testing.expect(st_empty.exists and st_empty.size == 0);
+    try std.testing.expect(kern.fs.stat("/greeting.txt").exists);
+    try std.testing.expect(!kern.fs.stat("/copy.txt").exists);
+    try std.testing.expect(!kern.fs.stat("/moved.txt").exists);
 }

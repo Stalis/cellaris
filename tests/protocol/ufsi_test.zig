@@ -111,3 +111,68 @@ test "ufsi rejects create or truncate on read-only mode" {
     try e.bytes("/f.txt");
     try std.testing.expectError(error.InvalidArgument, ufsi.decodeRequest(@intFromEnum(ufsi.Opcode.open), e.written()));
 }
+
+test "ufsi list, remove, rename request/result round-trip" {
+    var buf: [512]u8 = undefined;
+
+    // LIST request
+    const lreq: ufsi.Request = .{ .list = .{ .prefix = "/app" } };
+    const enc_lreq = try ufsi.encodeRequest(lreq, &buf);
+    const dec_lreq = try ufsi.decodeRequest(@intFromEnum(ufsi.Opcode.list), enc_lreq);
+    try std.testing.expectEqualStrings("/app", dec_lreq.list.prefix);
+
+    // LIST result + DirList.Iterator
+    var raw_entries_buf: [256]u8 = undefined;
+    var re: wire.Encoder = .{ .buf = &raw_entries_buf };
+    try ufsi.encodeDirEntry(&re, .{ .kind = .regular, .size = 42, .path = "/app.wasm" });
+    try ufsi.encodeDirEntry(&re, .{ .kind = .regular, .size = 0, .path = "/app.cfg" });
+
+    const lres: ufsi.Result = .{ .list = .{ .count = 2, .raw_entries = re.written() } };
+    const enc_lres = try ufsi.encodeResult(lres, &buf);
+    const dec_lres = try ufsi.decodeResult(.list, enc_lres);
+    try std.testing.expectEqual(@as(u16, 2), dec_lres.list.count);
+
+    var it = dec_lres.list.iterator();
+    const e0 = it.next().?;
+    try std.testing.expectEqual(ufsi.FileKind.regular, e0.kind);
+    try std.testing.expectEqual(@as(u64, 42), e0.size);
+    try std.testing.expectEqualStrings("/app.wasm", e0.path);
+
+    const e1 = it.next().?;
+    try std.testing.expectEqual(ufsi.FileKind.regular, e1.kind);
+    try std.testing.expectEqual(@as(u64, 0), e1.size);
+    try std.testing.expectEqualStrings("/app.cfg", e1.path);
+    try std.testing.expect(it.next() == null);
+
+    // REMOVE request/result
+    const rmreq: ufsi.Request = .{ .remove = .{ .path = "/old.txt" } };
+    const enc_rm = try ufsi.encodeRequest(rmreq, &buf);
+    const dec_rm = try ufsi.decodeRequest(@intFromEnum(ufsi.Opcode.remove), enc_rm);
+    try std.testing.expectEqualStrings("/old.txt", dec_rm.remove.path);
+    const enc_rm_res = try ufsi.encodeResult(.{ .remove = {} }, &buf);
+    _ = try ufsi.decodeResult(.remove, enc_rm_res);
+
+    // RENAME request/result
+    const rnreq: ufsi.Request = .{ .rename = .{ .old_path = "/a.txt", .new_path = "/b.txt" } };
+    const enc_rn = try ufsi.encodeRequest(rnreq, &buf);
+    const dec_rn = try ufsi.decodeRequest(@intFromEnum(ufsi.Opcode.rename), enc_rn);
+    try std.testing.expectEqualStrings("/a.txt", dec_rn.rename.old_path);
+    try std.testing.expectEqualStrings("/b.txt", dec_rn.rename.new_path);
+    const enc_rn_res = try ufsi.encodeResult(.{ .rename = {} }, &buf);
+    _ = try ufsi.decodeResult(.rename, enc_rn_res);
+}
+
+test "ufsi validPrefix checks" {
+    try std.testing.expect(ufsi.validPrefix(""));
+    try std.testing.expect(ufsi.validPrefix("/"));
+    try std.testing.expect(ufsi.validPrefix("/app"));
+    try std.testing.expect(!ufsi.validPrefix("relative"));
+    try std.testing.expect(!ufsi.validPrefix("/a/b"));
+    try std.testing.expect(!ufsi.validPrefix("/bad\x00"));
+
+    var buf: [64]u8 = undefined;
+    var e: wire.Encoder = .{ .buf = &buf };
+    try e.int(u16, 4);
+    try e.bytes("/a/b");
+    try std.testing.expectError(error.InvalidArgument, ufsi.decodeRequest(@intFromEnum(ufsi.Opcode.list), e.written()));
+}

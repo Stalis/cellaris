@@ -97,12 +97,22 @@ fn execCommand(line: []const u8) bool {
         cmdLogs(args[1..]);
     } else if (std.mem.eql(u8, cmd, "stop") or std.mem.eql(u8, cmd, "kill")) {
         cmdStop(args[1..]);
+    } else if (std.mem.eql(u8, cmd, "ls")) {
+        cmdLs(args[1..]);
     } else if (std.mem.eql(u8, cmd, "stat")) {
         cmdStat(args[1..]);
     } else if (std.mem.eql(u8, cmd, "cat")) {
         cmdCat(args[1..]);
+    } else if (std.mem.eql(u8, cmd, "touch")) {
+        cmdTouch(args[1..]);
     } else if (std.mem.eql(u8, cmd, "write")) {
         cmdWrite(line, args[1..]);
+    } else if (std.mem.eql(u8, cmd, "cp")) {
+        cmdCp(args[1..]);
+    } else if (std.mem.eql(u8, cmd, "mv")) {
+        cmdMv(args[1..]);
+    } else if (std.mem.eql(u8, cmd, "rm")) {
+        cmdRm(args[1..]);
     } else if (std.mem.eql(u8, cmd, "cfg")) {
         cmdCfg(line, args[1..]);
     } else {
@@ -120,9 +130,14 @@ fn cmdHelp() void {
         \\      [--grant <spec>...] [&]             Specs: ufsi[:ro|rw], uci:<scope>[:ro|rw], uni:<scope>, upi[:ro|rw]
         \\  logs <sid>                              Show captured logs of service <sid>
         \\  stop|kill <sid>                         Stop a running daemon service (UPI.STOP)
+        \\  ls [prefix]                             List files in UFSI (UFSI.LIST)
+        \\  cat <path>                              Print file contents from UFSI
         \\  stat <path>                             Stat file in UFSI
-        \\  cat <path>                              Read file from UFSI
-        \\  write <path> <text...>                  Write file to UFSI
+        \\  touch <path>                            Create empty file if missing
+        \\  write <path> <text...>                  Write text to file in UFSI
+        \\  cp <src> <dst>                          Copy file inside UFSI
+        \\  mv <src> <dst>                          Rename file (UFSI.RENAME)
+        \\  rm <path>                               Remove file (UFSI.REMOVE)
         \\  cfg get|set|del|list ...                Manage UCI key-value config
         \\  exit|quit                               Exit dsh
         \\
@@ -321,6 +336,27 @@ fn cmdStop(args: [][]const u8) void {
     g_con.printFmt("stop requested for sid={d}\n", .{sid});
 }
 
+fn cmdLs(args: [][]const u8) void {
+    const fs = g_ufsi orelse {
+        g_con.write("error: no UFSI capability\n") catch {};
+        return;
+    };
+    const prefix = if (args.len >= 1) args[0] else "";
+    var buf: [4096]u8 = undefined;
+    const dl = fs.list(prefix, &buf) catch |err| {
+        g_con.printFmt("ls error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    if (dl.count == 0) {
+        g_con.write("(empty)\n") catch {};
+        return;
+    }
+    var it = dl.iterator();
+    while (it.next()) |ent| {
+        g_con.printFmt("{s:<8} {d:>8}  {s}\n", .{ @tagName(ent.kind), ent.size, ent.path });
+    }
+}
+
 fn cmdStat(args: [][]const u8) void {
     const fs = g_ufsi orelse {
         g_con.write("error: no UFSI capability\n") catch {};
@@ -334,7 +370,7 @@ fn cmdStat(args: [][]const u8) void {
         g_con.printFmt("stat error: {s}\n", .{@errorName(err)});
         return;
     };
-    g_con.printFmt("{s}: exists={} size={d}\n", .{ args[0], st.exists, st.size });
+    g_con.printFmt("{s}: exists={} kind={s} size={d}\n", .{ args[0], st.exists, @tagName(st.kind), st.size });
 }
 
 fn cmdCat(args: [][]const u8) void {
@@ -353,6 +389,7 @@ fn cmdCat(args: [][]const u8) void {
     defer fs.close(fh) catch {};
     var buf: [2048]u8 = undefined;
     var off: u64 = 0;
+    var last_byte: u8 = '\n';
     while (true) {
         const r = fs.readChunk(fh, off, &buf) catch |err| {
             g_con.printFmt("read error: {s}\n", .{@errorName(err)});
@@ -360,10 +397,30 @@ fn cmdCat(args: [][]const u8) void {
         };
         if (r.len == 0) break;
         g_con.write(buf[0..r.len]) catch {};
+        last_byte = buf[r.len - 1];
         off += r.len;
         if (r.eof) break;
     }
-    g_con.write("\n") catch {};
+    if (off > 0 and last_byte != '\n') {
+        g_con.write("\n") catch {};
+    }
+}
+
+fn cmdTouch(args: [][]const u8) void {
+    const fs = g_ufsi orelse {
+        g_con.write("error: no UFSI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: touch <path>\n") catch {};
+        return;
+    }
+    const fh = fs.open(args[0], .read_write, .{ .create = true }) catch |err| {
+        g_con.printFmt("touch error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    fs.close(fh) catch {};
+    g_con.printFmt("touched {s}\n", .{args[0]});
 }
 
 fn cmdWrite(line: []const u8, args: [][]const u8) void {
@@ -386,6 +443,76 @@ fn cmdWrite(line: []const u8, args: [][]const u8) void {
         return;
     };
     g_con.printFmt("wrote {d} bytes to {s}\n", .{ n, args[0] });
+}
+
+fn cmdCp(args: [][]const u8) void {
+    const fs = g_ufsi orelse {
+        g_con.write("error: no UFSI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: cp <src> <dst>\n") catch {};
+        return;
+    }
+    const src_h = fs.open(args[0], .read, .{}) catch |err| {
+        g_con.printFmt("cp error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer fs.close(src_h) catch {};
+    const dst_h = fs.open(args[1], .read_write, .{ .create = true, .truncate = true }) catch |err| {
+        g_con.printFmt("cp error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer fs.close(dst_h) catch {};
+
+    var buf: [2048]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const r = fs.readChunk(src_h, off, &buf) catch |err| {
+            g_con.printFmt("cp read error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        if (r.len == 0) break;
+        _ = fs.writeChunk(dst_h, off, buf[0..r.len]) catch |err| {
+            g_con.printFmt("cp write error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        off += r.len;
+        if (r.eof) break;
+    }
+    g_con.printFmt("copied {d} bytes {s} -> {s}\n", .{ off, args[0], args[1] });
+}
+
+fn cmdMv(args: [][]const u8) void {
+    const fs = g_ufsi orelse {
+        g_con.write("error: no UFSI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: mv <src> <dst>\n") catch {};
+        return;
+    }
+    fs.rename(args[0], args[1]) catch |err| {
+        g_con.printFmt("mv error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("moved {s} -> {s}\n", .{ args[0], args[1] });
+}
+
+fn cmdRm(args: [][]const u8) void {
+    const fs = g_ufsi orelse {
+        g_con.write("error: no UFSI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: rm <path>\n") catch {};
+        return;
+    }
+    fs.remove(args[0]) catch |err| {
+        g_con.printFmt("rm error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("removed {s}\n", .{args[0]});
 }
 
 fn cmdCfg(line: []const u8, args: [][]const u8) void {

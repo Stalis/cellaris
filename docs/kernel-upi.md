@@ -47,6 +47,13 @@ Example session inside `dsh.wasm`:
 ```text
 dsh> caps
 dsh> ps
+dsh> ls
+dsh> touch /notes.txt
+dsh> write /notes.txt hello DSOS
+dsh> cat /notes.txt
+dsh> cp /notes.txt /notes-bak.txt
+dsh> mv /notes-bak.txt /archive.txt
+dsh> rm /archive.txt
 dsh> run /http-server.wasm --as webapp --daemon --grant ufsi --grant uci:webapp.:ro --grant uni:tcp:127.0.0.1:8080
 dsh> ps
 dsh> logs 7

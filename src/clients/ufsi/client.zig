@@ -185,6 +185,63 @@ pub const Client = struct {
         return res.stat;
     }
 
+    pub const OwnedDirEntry = struct {
+        kind: ufsi.FileKind,
+        size: u64,
+        path: []u8,
+    };
+
+    /// Lists entries matching `prefix` (empty `""` or `"/"` lists all).
+    /// Caller owns each `entry.path` and the returned slice.
+    pub fn list(self: *Client, gpa: std.mem.Allocator, prefix: []const u8, timeout: Io.Timeout) Error![]OwnedDirEntry {
+        var req_buf: [ufsi.max_path_len + 8]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .list = .{ .prefix = prefix } }, &req_buf) catch return error.InvalidArgument;
+        const id = self.conn.submit(ufsi.interface_id, ufsi.version, @intFromEnum(ufsi.Opcode.list), payload) catch |e| return mapSubmitError(e);
+        const outcome = self.conn.wait(id, timeout) catch |err| return switch (err) {
+            error.Timeout => error.Timeout,
+            error.Canceled => error.Canceled,
+            error.UnknownOperation => error.ProtocolError,
+        };
+        switch (outcome) {
+            .outcome_unknown => return error.OutcomeUnknown,
+            .failed => |f| return mapWireError(f.code),
+            .completed => |c| {
+                defer c.deinit(self.conn.gpa);
+                const res = ufsi.decodeResult(.list, c.payload) catch return error.ProtocolError;
+                const entries = gpa.alloc(OwnedDirEntry, res.list.count) catch return error.ResourceExhausted;
+                var filled: usize = 0;
+                errdefer {
+                    for (entries[0..filled]) |e| gpa.free(e.path);
+                    gpa.free(entries);
+                }
+                var it = res.list.iterator();
+                while (it.next()) |ent| {
+                    entries[filled] = .{
+                        .kind = ent.kind,
+                        .size = ent.size,
+                        .path = gpa.dupe(u8, ent.path) catch return error.ResourceExhausted,
+                    };
+                    filled += 1;
+                }
+                return entries;
+            },
+        }
+    }
+
+    pub fn remove(self: *Client, path: []const u8, timeout: Io.Timeout) Error!void {
+        var req_buf: [ufsi.max_path_len + 8]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .remove = .{ .path = path } }, &req_buf) catch return error.InvalidArgument;
+        const id = self.conn.submit(ufsi.interface_id, ufsi.version, @intFromEnum(ufsi.Opcode.remove), payload) catch |e| return mapSubmitError(e);
+        _ = try self.waitResult(.remove, id, timeout);
+    }
+
+    pub fn rename(self: *Client, old_path: []const u8, new_path: []const u8, timeout: Io.Timeout) Error!void {
+        var req_buf: [ufsi.max_path_len * 2 + 16]u8 = undefined;
+        const payload = ufsi.encodeRequest(.{ .rename = .{ .old_path = old_path, .new_path = new_path } }, &req_buf) catch return error.InvalidArgument;
+        const id = self.conn.submit(ufsi.interface_id, ufsi.version, @intFromEnum(ufsi.Opcode.rename), payload) catch |e| return mapSubmitError(e);
+        _ = try self.waitResult(.rename, id, timeout);
+    }
+
     /// Application helper: reads an entire file into memory asynchronously.
     /// Internal chunks are pipelined up to `read_ahead` deep. Bounded by
     /// `max_bytes` to avoid unbounded allocations on untrusted files.
