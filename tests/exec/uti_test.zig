@@ -122,3 +122,54 @@ test "uti scheduler: existing ufsi-app.wasm runs identically under scheduled mod
     try std.testing.expectEqual(@as(u32, 1), stats.goroutines_spawned);
     try std.testing.expect(fs.stat("/wasm-hello.txt").exists);
 }
+
+test "uni codec and scope authorization rules" {
+    const uni = dsos.uni;
+    const auth = dsos.auth;
+    const netd = dsos.netd;
+
+    var buf: [256]u8 = undefined;
+    const l_enc = try uni.encodeRequest(.{ .listen = .{ .host = "127.0.0.1", .port = 8080 } }, &buf);
+    const l_dec = try uni.decodeRequest(@intFromEnum(uni.Opcode.listen), l_enc);
+    try std.testing.expectEqualStrings("127.0.0.1", l_dec.listen.host);
+    try std.testing.expectEqual(@as(u16, 8080), l_dec.listen.port);
+
+    const a_enc = try uni.encodeResult(.{ .accept = .{ .conn = @enumFromInt(0x18001), .peer = "127.0.0.1:54321" } }, &buf);
+    const a_dec = try uni.decodeResult(.accept, a_enc);
+    try std.testing.expectEqualStrings("127.0.0.1:54321", a_dec.accept.peer);
+
+    const key = auth.deriveKey("uni-scope-test");
+    const exact_tok = try auth.mintToken(&key, .{
+        .interface = .uni,
+        .interface_version = 1,
+        .subject = "webapp",
+        .scope = "tcp:127.0.0.1:8080",
+        .rights = auth.Rights.read_write,
+    });
+    const exact_p = try auth.verifyToken(&key, &exact_tok, .uni, 1, 0);
+    try std.testing.expect(netd.NetService.allowsListen(&exact_p, "127.0.0.1", 8080));
+    try std.testing.expect(!netd.NetService.allowsListen(&exact_p, "127.0.0.1", 8081));
+    try std.testing.expect(!netd.NetService.allowsListen(&exact_p, "0.0.0.0", 8080));
+
+    const host_prefix_tok = try auth.mintToken(&key, .{
+        .interface = .uni,
+        .interface_version = 1,
+        .subject = "webapp",
+        .scope = "tcp:127.0.0.1:",
+        .rights = auth.Rights.read_write,
+    });
+    const prefix_p = try auth.verifyToken(&key, &host_prefix_tok, .uni, 1, 0);
+    try std.testing.expect(netd.NetService.allowsListen(&prefix_p, "127.0.0.1", 0));
+    try std.testing.expect(netd.NetService.allowsListen(&prefix_p, "127.0.0.1", 9090));
+    try std.testing.expect(!netd.NetService.allowsListen(&prefix_p, "0.0.0.0", 9090));
+
+    const ro_tok = try auth.mintToken(&key, .{
+        .interface = .uni,
+        .interface_version = 1,
+        .subject = "reader",
+        .scope = "*",
+        .rights = auth.Rights.read_only,
+    });
+    const ro_p = try auth.verifyToken(&key, &ro_tok, .uni, 1, 0);
+    try std.testing.expect(!netd.NetService.allowsListen(&ro_p, "127.0.0.1", 8080));
+}

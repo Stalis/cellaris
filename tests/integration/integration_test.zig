@@ -308,3 +308,169 @@ test "integration: authenticated UCI config-server enforces isolation over TCP f
         try std.testing.expectEqualStrings("super-secret-value", beta_val);
     }
 }
+
+fn httpGet(gpa: std.mem.Allocator, io: std.Io, port: u16, path: []const u8) ![]u8 {
+    const ip = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try dsos.tcp_transport.connect(io, ip);
+    defer stream.close(io);
+
+    var wbuf: [512]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.print("GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{ path, port });
+    try w.interface.flush();
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rbuf: [2048]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&rbuf};
+        const n = stream.read(io, &iov) catch break;
+        if (n == 0) break;
+        try out.appendSlice(gpa, rbuf[0..n]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + UTI goroutines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const key = dsos.auth.deriveKey("http-integ-secret");
+
+    const wasm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, build_options.http_server_wasm_path, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(wasm_bytes);
+
+    // 1. Setup RAMFS (UFSI v1)
+    var fs = dsos.ramfs.RamFs.init(gpa, io, .{});
+    defer fs.deinit();
+    const LocalFsCtx = struct {
+        fs: *dsos.ramfs.RamFs,
+        session: dsos.ramfs.SessionState = undefined,
+        fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.fs.handle(&self.session, op, payload, out);
+        }
+    };
+    var fs_ctx: LocalFsCtx = .{ .fs = &fs };
+    fs.initSession(&fs_ctx.session);
+    defer fs.deinitSession(&fs_ctx.session);
+    var fs_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &fs_ctx, LocalFsCtx.dispatch, 32);
+    defer fs_ep.deinit();
+
+    // 2. Setup KvConfig (UCI v1) scoped to "webapp."
+    var kv = dsos.kvconfig.KvConfig.init(gpa, io, .{});
+    defer kv.deinit();
+    try kv.seed("webapp.host", "127.0.0.1");
+    try kv.seed("webapp.port", "0");
+    try kv.seed("webapp.title", "DSOS Live Web");
+    try kv.seed("webapp.max_requests", "4");
+
+    const LocalKvCtx = struct {
+        store: *dsos.kvconfig.KvConfig,
+        session: dsos.kvconfig.SessionState = undefined,
+        fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.store.handle(&self.session, op, payload, out);
+        }
+    };
+    var kv_ctx: LocalKvCtx = .{ .store = &kv };
+    kv.initSession(&kv_ctx.session);
+    defer kv.deinitSession(&kv_ctx.session);
+    const kv_tok = try dsos.auth.mintToken(&key, .{
+        .interface = .uci,
+        .interface_version = 1,
+        .subject = "webapp",
+        .scope = "webapp.",
+        .rights = dsos.auth.Rights.read_only,
+    });
+    kv.onAuthenticated(&kv_ctx.session, try dsos.auth.verifyToken(&key, &kv_tok, .uci, 1, 0));
+    var kv_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &kv_ctx, LocalKvCtx.dispatch, 32);
+    defer kv_ep.deinit();
+
+    // 3. Setup async NetService (UNI v1) scoped to "tcp:127.0.0.1:"
+    const net_tok = try dsos.auth.mintToken(&key, .{
+        .interface = .uni,
+        .interface_version = 1,
+        .subject = "webapp",
+        .scope = "tcp:127.0.0.1:",
+        .rights = dsos.auth.Rights.read_write,
+    });
+    const net_principal = try dsos.auth.verifyToken(&key, &net_tok, .uni, 1, 0);
+    const net_srv = try dsos.netd.NetService.init(gpa, io, .{
+        .principal = net_principal,
+        .require_auth = true,
+    });
+    defer net_srv.deinit();
+
+    // 4. Grant all capabilities to the sandboxed Wasm host
+    var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+    defer host_env.deinit();
+    _ = try host_env.grantCapability(.{
+        .interface = dsos.ufsi.interface_id,
+        .interface_version = dsos.ufsi.version,
+        .target = .{ .local = &fs_ep },
+    });
+    _ = try host_env.grantCapability(.{
+        .interface = dsos.uci.interface_id,
+        .interface_version = dsos.uci.version,
+        .target = .{ .local = &kv_ep },
+    });
+    _ = try host_env.grantCapability(.{
+        .interface = dsos.uni.interface_id,
+        .interface_version = dsos.uni.version,
+        .target = .{ .async_local = net_srv.asyncEndpoint() },
+    });
+
+    // Run Wasm HTTP server in a concurrent host task (unlimited lifetime fuel, 4096 quantum)
+    const ServerRunner = struct {
+        fn run(a: std.mem.Allocator, bytes: []const u8, h: *dsos.exec_host.Host, io_inst: std.Io) dsos.wasm.ScheduledExecError!dsos.scheduler.RunStats {
+            return dsos.wasm.executeScheduled(a, bytes, h, .{}, .{ .fuel = null }, .{
+                .quantum = 4096,
+                .virtual_clock = true,
+                .io = io_inst,
+            });
+        }
+    };
+    var srv_future = try io.concurrent(ServerRunner.run, .{ gpa, wasm_bytes, &host_env, io });
+
+    // Wait for server to bind ephemeral TCP port
+    var port: u16 = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        port = net_srv.last_bound_port.load(.acquire);
+        if (port != 0) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(port != 0);
+
+    // Fire 4 real HTTP/1.1 requests over TCP!
+    {
+        const r1 = try httpGet(gpa, io, port, "/");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>DSOS Live Web</h1>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "X-Powered-By: DSOS-Wasm") != null);
+    }
+    {
+        const r2 = try httpGet(gpa, io, port, "/api/info");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\"server\":\"DSOS Live Web\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\"scope\":\"webapp.\"") != null);
+    }
+    {
+        const r3 = try httpGet(gpa, io, port, "/health");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, r3, "\r\n\r\nok\n"));
+    }
+    {
+        const r4 = try httpGet(gpa, io, port, "/missing.txt");
+        defer gpa.free(r4);
+        try std.testing.expect(std.mem.startsWith(u8, r4, "HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    // Server should cleanly exit after serving max_requests=4!
+    const stats = try srv_future.await(io);
+    try std.testing.expectEqual(@as(i32, 0), stats.exit_code);
+    try std.testing.expectEqual(@as(u32, 5), stats.goroutines_spawned); // main + 4 HTTP conn goroutines
+}

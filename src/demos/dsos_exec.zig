@@ -17,11 +17,13 @@ const dsos = @import("service_kernel_project");
 const wire = dsos.wire;
 const auth = dsos.auth;
 const ufsi = dsos.ufsi;
+const uni = dsos.uni;
 const uci = dsos.uci;
 const transport = dsos.transport;
 const client_rt = dsos.client_rt;
 const ramfs = dsos.ramfs;
 const kvconfig = dsos.kvconfig;
+const netd = dsos.netd;
 const exec_host = dsos.exec_host;
 const wasm = dsos.wasm;
 
@@ -63,6 +65,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --cap uci=<uri>        Grant authenticated UCI v1 capability over Unix/TCP
             \\  --in-memory-ramfs      Grant in-process RAMFS (UFSI v1) capability
             \\  --in-memory-kv         Grant in-process KvConfig (UCI v1) capability
+            \\  --seed-kv <k>=<v>      Pre-seed key/value in --in-memory-kv (repeatable)
+            \\  --net-scope <scope>    Grant UNI v1 TCP capability restricted to scope (e.g. tcp:127.0.0.1:8080)
             \\  --subject <name>       Principal identity for minted tokens (default: app_alpha)
             \\  --scope <prefix>       Authorized key prefix (default: <subject>.)
             \\  --rights <rwdla>       Token rights bitmask (default: rwdl)
@@ -71,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --quantum <N>          Fuel quantum per goroutine turn (default: 4096)
             \\  --real-clock           Use real wall-clock sleep for UTI.SLEEP (default: virtual clock)
             \\  --fuel <N>             Wasm instruction budget (default: 50000000)
+            \\  --unlimited-fuel       Disable lifetime fuel cap (for long-lived servers)
             \\
         , .{});
         try out.flush();
@@ -80,13 +85,15 @@ pub fn main(init: std.process.Init) !void {
     const wasm_path = args[1];
     var ufsi_uris: std.ArrayListUnmanaged([]const u8) = .empty;
     var uci_uris: std.ArrayListUnmanaged([]const u8) = .empty;
+    var kv_seeds: std.ArrayListUnmanaged([]const u8) = .empty;
     var use_local_ramfs = false;
     var use_local_kv = false;
+    var net_scope: ?[]const u8 = null;
     var subject: []const u8 = "app_alpha";
     var explicit_scope: ?[]const u8 = null;
     var rights_str: []const u8 = "rwdl";
     var secret: []const u8 = "dsos-dev-secret";
-    var fuel: u64 = 50_000_000;
+    var fuel: ?u64 = 50_000_000;
     var enable_uti = true;
     var quantum: u64 = 4096;
     var real_clock = false;
@@ -109,6 +116,12 @@ pub fn main(init: std.process.Init) !void {
             use_local_ramfs = true;
         } else if (std.mem.eql(u8, args[i], "--in-memory-kv")) {
             use_local_kv = true;
+        } else if (std.mem.eql(u8, args[i], "--seed-kv") and i + 1 < args.len) {
+            i += 1;
+            try kv_seeds.append(arena, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--net-scope") and i + 1 < args.len) {
+            i += 1;
+            net_scope = args[i];
         } else if (std.mem.eql(u8, args[i], "--subject") and i + 1 < args.len) {
             i += 1;
             subject = args[i];
@@ -131,6 +144,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--fuel") and i + 1 < args.len) {
             i += 1;
             fuel = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--unlimited-fuel")) {
+            fuel = null;
         }
     }
 
@@ -222,6 +237,11 @@ pub fn main(init: std.process.Init) !void {
     if (use_local_kv) {
         local_kv = kvconfig.KvConfig.init(gpa, io, .{});
         try local_kv.?.seed("app_beta.secret", "beta-private-api-key");
+        for (kv_seeds.items) |kv_str| {
+            if (std.mem.indexOfScalar(u8, kv_str, '=')) |eq| {
+                try local_kv.?.seed(kv_str[0..eq], kv_str[eq + 1 ..]);
+            }
+        }
         local_kv_ctx = .{ .store = &local_kv.? };
         local_kv.?.initSession(&local_kv_ctx.session);
 
@@ -247,7 +267,34 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    try out.print("[dsos-exec] verifying & executing {s} (fuel={d}, uti={})...\n", .{ wasm_path, fuel, enable_uti });
+    // Optional UNI v1 TCP networking capability
+    var net_srv: ?*netd.NetService = null;
+    defer if (net_srv) |ns| ns.deinit();
+    if (net_scope) |nscope| {
+        const net_tok = try auth.mintToken(&auth_key, .{
+            .token_id = 2,
+            .interface = uni.interface_id,
+            .interface_version = uni.version,
+            .subject = subject,
+            .scope = nscope,
+            .rights = rights,
+        });
+        const net_principal = try auth.verifyToken(&auth_key, &net_tok, uni.interface_id, uni.version, 0);
+        net_srv = try netd.NetService.init(gpa, io, .{
+            .principal = net_principal,
+            .require_auth = true,
+        });
+        const cap_id = try host_env.grantCapability(.{
+            .interface = uni.interface_id,
+            .interface_version = uni.version,
+            .target = .{ .async_local = net_srv.?.asyncEndpoint() },
+        });
+        try out.print("[dsos-exec] granted cap={d} -> UNI v1 (netd, subject={s}, scope={s})\n", .{
+            cap_id, subject, nscope,
+        });
+    }
+
+    try out.print("[dsos-exec] verifying & executing {s} (fuel={?d}, uti={})...\n", .{ wasm_path, fuel, enable_uti });
     try out.flush();
 
     if (enable_uti) {

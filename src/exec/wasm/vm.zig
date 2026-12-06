@@ -20,7 +20,9 @@ pub const null_ref: u32 = std.math.maxInt(u32);
 
 pub const RunOptions = struct {
     /// Maximum total Wasm instructions executed before trapping with `OutOfFuel`.
-    fuel: u64 = 50_000_000,
+    /// `null` disables the lifetime fuel cap (for long-lived servers/daemons),
+    /// while per-turn `quantum` preemption still applies in the scheduler.
+    fuel: ?u64 = 50_000_000,
     max_memory_pages: u32 = 256,
     max_call_depth: u32 = 256,
     max_stack_values: usize = 16384,
@@ -145,7 +147,7 @@ pub const Instance = struct {
     sp_global_idx: ?u32 = null,
     free_stacks: std.ArrayListUnmanaged(StackRegion) = .empty,
 
-    fuel_remaining: u64,
+    fuel_remaining: ?u64,
     instructions_executed: u64 = 0,
 
     pub fn init(
@@ -375,9 +377,11 @@ pub const Instance = struct {
 
         while (fiber.frames.items.len > 0) {
             if (budget == 0) return .yielded;
-            if (self.fuel_remaining == 0) return error.OutOfFuel;
+            if (self.fuel_remaining) |*rem| {
+                if (rem.* == 0) return error.OutOfFuel;
+                rem.* -= 1;
+            }
             budget -= 1;
-            self.fuel_remaining -= 1;
             self.instructions_executed += 1;
 
             const frame_idx = fiber.frames.items.len - 1;

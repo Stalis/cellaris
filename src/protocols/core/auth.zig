@@ -186,7 +186,7 @@ pub fn validScope(s: []const u8) bool {
         const ok = (ch >= 'a' and ch <= 'z') or
             (ch >= 'A' and ch <= 'Z') or
             (ch >= '0' and ch <= '9') or
-            ch == '_' or ch == '-' or ch == '.' or ch == '/';
+            ch == '_' or ch == '-' or ch == '.' or ch == '/' or ch == ':';
         if (!ok) return false;
     }
     return true;

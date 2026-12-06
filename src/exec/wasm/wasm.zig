@@ -34,7 +34,7 @@ pub fn execute(
     return .{
         .exit_code = code,
         .instructions_executed = inst.instructions_executed,
-        .fuel_remaining = inst.fuel_remaining,
+        .fuel_remaining = inst.fuel_remaining orelse 0,
     };
 }
 

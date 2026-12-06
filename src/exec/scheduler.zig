@@ -145,6 +145,8 @@ pub const Scheduler = struct {
     select_groups: std.ArrayListUnmanaged(*SelectGroup) = .empty,
 
     current_gid: uti.GoroutineId = 0,
+    next_gid: uti.GoroutineId = 2,
+    goroutines_spawned: u32 = 0,
     virtual_now_ms: u64 = 0,
     select_rr: u32 = 0,
     context_switches: u64 = 0,
@@ -226,6 +228,7 @@ pub const Scheduler = struct {
             .state = .runnable,
             .fiber = main_fiber,
         });
+        self.goroutines_spawned = 1;
         try self.run_queue.append(self.gpa, 1);
 
         while (true) {
@@ -237,8 +240,8 @@ pub const Scheduler = struct {
                 return .{
                     .exit_code = @truncate(main_g.exit_value),
                     .instructions_executed = self.inst.instructions_executed,
-                    .fuel_remaining = self.inst.fuel_remaining,
-                    .goroutines_spawned = @intCast(self.goroutines.items.len),
+                    .fuel_remaining = self.inst.fuel_remaining orelse 0,
+                    .goroutines_spawned = self.goroutines_spawned,
                     .context_switches = self.context_switches,
                 };
             }
@@ -269,7 +272,7 @@ pub const Scheduler = struct {
             }
 
             const gid = self.run_queue.orderedRemove(0);
-            const g_idx: usize = @intCast(gid - 1);
+            const g_idx = self.findGoroutineIndex(gid) orelse continue;
             if (self.goroutines.items[g_idx].state != .runnable) continue;
 
             self.current_gid = gid;
@@ -318,10 +321,22 @@ pub const Scheduler = struct {
         }
     }
 
+    fn findGoroutineIndex(self: *const Scheduler, gid: uti.GoroutineId) ?usize {
+        if (gid == 0) return null;
+        if (gid == 1 and self.goroutines.items.len > 0 and self.goroutines.items[0].id == 1) return 0;
+        for (self.goroutines.items, 0..) |g, i| {
+            if (g.id == gid) return i;
+        }
+        return null;
+    }
+
     fn onGoroutineExited(self: *Scheduler, g_idx: usize, exit_val: i64) void {
         const g = &self.goroutines.items[g_idx];
         g.state = .exited;
         g.exit_value = exit_val;
+        // Release fiber buffers immediately so long-lived servers don't accumulate memory.
+        g.fiber.deinit(self.gpa);
+        g.fiber = .{};
         if (g.stack_region) |reg| {
             self.inst.freeGoroutineStack(reg);
             g.stack_region = null;
@@ -518,9 +533,19 @@ pub const Scheduler = struct {
         var out_buf: [64]u8 = undefined;
         switch (req) {
             .spawn => |r| {
+                // Find a recyclable exited slot if table is full (never slot 0 = main).
+                var reuse_idx: ?usize = null;
                 if (self.goroutines.items.len >= self.options.max_goroutines) {
-                    self.failOp(slot, .resource_exhausted);
-                    return op_id;
+                    for (self.goroutines.items[1..], 1..) |g, i| {
+                        if (g.state == .exited and g.join_waiters.items.len == 0) {
+                            reuse_idx = i;
+                            break;
+                        }
+                    }
+                    if (reuse_idx == null) {
+                        self.failOp(slot, .resource_exhausted);
+                        return op_id;
+                    }
                 }
                 const func_idx = self.inst.resolveSpawnTarget(r.func_ref) orelse {
                     self.failOp(slot, .invalid_argument);
@@ -536,20 +561,31 @@ pub const Scheduler = struct {
                     self.failOp(slot, .internal_error);
                     return op_id;
                 };
-                const new_gid: uti.GoroutineId = @intCast(self.goroutines.items.len + 1);
-                self.goroutines.append(self.gpa, .{
+                const new_gid = self.next_gid;
+                self.next_gid += 1;
+                const new_g: Goroutine = .{
                     .id = new_gid,
                     .state = .runnable,
                     .fiber = fiber,
                     .stack_region = stack_reg,
-                }) catch {
-                    self.failOp(slot, .resource_exhausted);
-                    return op_id;
                 };
+                if (reuse_idx) |ri| {
+                    self.goroutines.items[ri].deinit(self.gpa);
+                    self.goroutines.items[ri] = new_g;
+                } else {
+                    self.goroutines.append(self.gpa, new_g) catch {
+                        var tmp = new_g;
+                        tmp.deinit(self.gpa);
+                        self.inst.freeGoroutineStack(stack_reg);
+                        self.failOp(slot, .resource_exhausted);
+                        return op_id;
+                    };
+                }
                 self.run_queue.append(self.gpa, new_gid) catch {
                     self.failOp(slot, .resource_exhausted);
                     return op_id;
                 };
+                self.goroutines_spawned += 1;
                 const enc = uti.encodeResult(.{ .spawn = new_gid }, &out_buf) catch unreachable;
                 self.completeOp(slot, enc);
             },
@@ -569,11 +605,15 @@ pub const Scheduler = struct {
                 }
             },
             .join => |r| {
-                if (r.gid == 0 or r.gid > self.goroutines.items.len or r.gid == self.current_gid) {
+                const target_idx = self.findGoroutineIndex(r.gid) orelse {
+                    self.failOp(slot, .invalid_argument);
+                    return op_id;
+                };
+                if (r.gid == self.current_gid) {
                     self.failOp(slot, .invalid_argument);
                     return op_id;
                 }
-                const target = &self.goroutines.items[@intCast(r.gid - 1)];
+                const target = &self.goroutines.items[target_idx];
                 if (target.state == .exited) {
                     const enc = uti.encodeResult(.{ .join = target.exit_value }, &out_buf) catch unreachable;
                     self.completeOp(slot, enc);

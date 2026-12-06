@@ -138,6 +138,21 @@ pub fn build(b: *std.Build) void {
     uti_guest_wasm.rdynamic = true;
     b.installArtifact(uti_guest_wasm);
 
+    const http_server_wasm = b.addExecutable(.{
+        .name = "http-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/http_server.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    http_server_wasm.entry = .disabled;
+    http_server_wasm.rdynamic = true;
+    b.installArtifact(http_server_wasm);
+
     const deadlock_guest_wasm = b.addExecutable(.{
         .name = "deadlock-app",
         .root_module = b.createModule(.{
@@ -170,6 +185,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm.getEmittedBin());
     test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm.getEmittedBin());
     test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("http_server_wasm_path", http_server_wasm.getEmittedBin());
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 

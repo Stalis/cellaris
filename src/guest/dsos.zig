@@ -9,6 +9,7 @@ pub const wire = protocols.wire;
 pub const auth = protocols.auth;
 pub const ufsi = protocols.ufsi;
 pub const uti = protocols.uti;
+pub const uni = protocols.uni;
 pub const uci = protocols.uci;
 
 pub const abi = struct {
@@ -421,5 +422,102 @@ pub const UtiClient = struct {
             .closed = res.chan_select.closed,
             .data = out_buf[0..n],
         };
+    }
+};
+
+/// Freestanding UNI v1 client (TCP listener & stream networking over DSOS ABI).
+pub const UniClient = struct {
+    cap_id: i32,
+
+    pub const ListenResult = struct {
+        listener: uni.NetHandle,
+        bound_port: u16,
+    };
+
+    pub const AcceptResult = struct {
+        conn: uni.NetHandle,
+        peer: []const u8,
+    };
+
+    pub const RecvResult = struct {
+        eof: bool,
+        data: []const u8,
+    };
+
+    pub fn discover() ?UniClient {
+        const cap = findCapability(uni.interface_id, uni.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn listen(self: UniClient, host: []const u8, port: u16) GuestError!ListenResult {
+        var req_buf: [uni.max_addr_len + 8]u8 = undefined;
+        const payload = uni.encodeRequest(.{ .listen = .{ .host = host, .port = port } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uni.Opcode.listen), payload);
+        var resp_buf: [32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uni.decodeResult(.listen, w.payload) catch return error.ProtocolError;
+        return .{ .listener = res.listen.listener, .bound_port = res.listen.bound_port };
+    }
+
+    pub fn accept(self: UniClient, listener: uni.NetHandle, peer_buf: []u8) GuestError!AcceptResult {
+        var req_buf: [16]u8 = undefined;
+        const payload = uni.encodeRequest(.{ .accept = .{ .listener = listener } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uni.Opcode.accept), payload);
+        var resp_buf: [uni.max_addr_len + 32]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uni.decodeResult(.accept, w.payload) catch return error.ProtocolError;
+        const n = @min(res.accept.peer.len, peer_buf.len);
+        @memcpy(peer_buf[0..n], res.accept.peer[0..n]);
+        return .{ .conn = res.accept.conn, .peer = peer_buf[0..n] };
+    }
+
+    pub fn recv(self: UniClient, conn: uni.NetHandle, out_buf: []u8) GuestError!RecvResult {
+        const cap_len: u32 = @intCast(@min(out_buf.len, 4096));
+        var req_buf: [16]u8 = undefined;
+        const payload = uni.encodeRequest(.{ .recv = .{ .conn = conn, .max_len = cap_len } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uni.Opcode.recv), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = uni.decodeResult(.recv, w.payload) catch return error.ProtocolError;
+        const n = res.recv.data.len;
+        if (n > out_buf.len) return error.ResourceExhausted;
+        @memcpy(out_buf[0..n], res.recv.data);
+        return .{ .eof = res.recv.eof, .data = out_buf[0..n] };
+    }
+
+    pub fn send(self: UniClient, conn: uni.NetHandle, data: []const u8) GuestError!u32 {
+        var sent_total: u32 = 0;
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const chunk_len = @min(data.len - pos, 4000);
+            const chunk = data[pos..][0..chunk_len];
+            var req_buf: [4096]u8 = undefined;
+            const payload = uni.encodeRequest(.{ .send = .{ .conn = conn, .data = chunk } }, &req_buf) catch return error.ProtocolError;
+            const op_id = try submitRaw(self.cap_id, @intFromEnum(uni.Opcode.send), payload);
+            var resp_buf: [16]u8 = undefined;
+            const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+            if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+            if (w.meta.kind != 0) return error.OutcomeUnknown;
+            const res = uni.decodeResult(.send, w.payload) catch return error.ProtocolError;
+            sent_total += res.send;
+            pos += chunk_len;
+        }
+        return sent_total;
+    }
+
+    pub fn close(self: UniClient, handle: uni.NetHandle) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const payload = uni.encodeRequest(.{ .close = .{ .handle = handle } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(uni.Opcode.close), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
     }
 };
