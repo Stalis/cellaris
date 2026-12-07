@@ -1,35 +1,50 @@
-# Cellaris Prototype Limitations and Future Roadmap
+# Cellaris Implementation Status, Limitations & Roadmap
 
-## Implemented in this Prototype
+## 1. Implemented Today
 
-1. **Protocol Envelope and Framing**: Fixed 40-byte little-endian header with magic, versioning, category, endpoint routing, and bounded payloads up to 64 KiB.
-2. **Asynchronous Messaging Runtime**: Dedicated reader task per connection, bounded pending tables, futex-backed condition variable dispatch, non-blocking submission, `poll()`, `wait()`, and completion-order `waitAny()`.
-3. **Bounded Backpressure**: Server bounded job queue; rejects incoming requests with immediate `busy` FAILURE without queueing or executing.
-4. **Unified Transports**: Unix domain sockets (local IPC) and TCP (remote transport) reusing the exact same envelope, frames, client API, and server runtime.
-5. **UFSI v1 Protocol**: OPEN, READ, WRITE, CLOSE, STAT with explicit little-endian codecs and canonical validations.
-6. **RAMFS Service**: Multi-client in-memory filesystem with per-file `Io.RwLock` synchronization, per-session descriptor tables, generation counters, and byte-budget accounting.
-7. **Client Streaming & Whole-File Helpers**: Pipelined bounded-window `ReadStream` and bounded asynchronous `readFile()`.
-8. **Multi-Process Demos & Tests**: Separate daemon and client processes, out-of-order execution, and graceful disconnect handling on service termination.
+1. **Core Wire Protocol & Framing (`CLRS` v1)**: Fixed 40-byte little-endian header, canonical decoders, bounded payloads up to 64 KiB, and structured error codes across in-kernel channels, Unix domain sockets, and TCP.
+2. **Cryptographic Internal Authorization**: HMAC-SHA256 signed capability tokens (`auth.Token`), constant-time verification, namespace scopes (`app_alpha.`, `tcp:127.0.0.1:8080`, `*`), and fine-grained capability rights (`ufsi:Read`, `ufsi:Append`, `ufsi:Traverse`, `uni:TcpServe`, etc.).
+3. **Eight Active Unified Protocols**:
+   - `auth (0)` — session authentication handshake
+   - `ufsi (1)` — async filesystem (`OPEN`, `READ`, `WRITE`, `CLOSE`, `STAT`, `LIST`, `REMOVE`, `RENAME`)
+   - `uti (2)` — Go-style goroutines, `SLEEP`, `JOIN`, CSP channels, atomic `SELECT`, deadlock detection
+   - `uni (4)` — scope-authorized async TCP sockets (hosted mode)
+   - `uci (5)` — prefix-scoped key-value configuration
+   - `upi (6)` — Kernel Service Manager (19 opcodes, `svc` lifecycle, manifests, port wiring, cloning, kmod loading)
+   - `uconi (7)` — capability-scoped console I/O (stdio and bare-metal PL011 UART0)
+   - `usvc (8)` — user-space Wasm provider server port for Wasm-to-Wasm IPC
+4. **Zero-WASI WebAssembly Sandbox & Multi-Language Guests**:
+   - Non-recursive resumable Wasm VM with strict 9-call `"cellaris"` import whitelist, fuel preemption, and `QuotaAllocator` memory budgets.
+   - Guest SDKs and working services in both **Zig** and **TypeScript (AssemblyScript)**.
+5. **Declarative Embedded Manifests, Named Ports & Multi-Instance Cloning**:
+   - Compile-time validated UTF-8 TOML manifests embedded directly in `.wasm` (`"cellaris.manifest"`) and `.cmod` (`.cellaris.manifest` / `__clrs_man`) binaries.
+   - Multiple independent providers of the same protocol, named port discovery (`cap_port`), `svc register --bind --set --start`, and `svc clone` with deep-copied bindings and UCI configuration.
+6. **Native Kernel Modules (`cellaris_kmod_v1` & `.cmod`)**:
+   - Stable C99 ABI (`include/cellaris_kmod.h`) unified with the manifest & capability registry.
+   - Static built-ins (`kmod://ramfs`, `kmod://kvconfig`, `kmod://c-memfs`) and dynamic `.cmod` loading on both host (`std.DynLib`) and bare-metal `aarch64` (custom ELF64 PIC loader with ARMv8-A `dc cvau`/`ic ivau` cache maintenance and refcounted safe unload).
+7. **Bare-Metal `aarch64` Boot (QEMU `virt` & Apple Silicon HVF)**:
+   - Standalone `cellaris-kernel.elf` booting directly into `/cellsh.wasm` with EL1 MMU, PL011 UART, ARM Generic Timer, coalescing `KernelHeap`, and automated smoke tests verifying **`heap used: 0 bytes`** on shutdown.
 
-## Known Limitations of the MVP
+---
 
-### 1. Security and Transport Encryption
-- **No authentication or encryption**: Communication over TCP is unencrypted plain binary framing.
-- **Untrusted networks**: The prototype is suitable only for local machine communication and private testbeds. Production deployment across physical networks will require TLS 1.3 or WireGuard encapsulation.
-- Default binding is `127.0.0.1` for safety.
+## 2. Current Limitations & Roadmap
 
-### 2. Capabilities and Resource Descriptors
-- Descriptors (`FileHandle`) are currently local logical indices with generation counters, scoped to a single connection's session.
-- No cross-machine capability delegation: handles cannot be forwarded to a third endpoint and dereferenced.
-- When ported to a microkernel, these opaque descriptors will wrap kernel-enforced capability handles (`cap_t`).
+### 1. Bare-Metal Networking (`UNI v1` on `aarch64`)
+- `UNI v1` currently runs in hosted mode (`NetService` over OS sockets).
+- **Planned**: Implement a native `virtio-net` + TCP/IP stack (e.g., `lwIP` or `smoltcp`) as a Cellaris native kernel module (`.cmod` / `kmod://`) exposing `uni://default` on bare-metal `aarch64`.
 
-### 3. Distributed Consistency and Fault Tolerance
-- **No consensus or clustering**: No Raft, Paxos, or replication.
-- **No distributed transactions**: Operations are single-provider requests.
-- **No persistent message queues or retries**: Disconnections during an operation result in `outcome_unknown`. The client deliberately does NOT perform automatic retries on non-idempotent operations (WRITE).
-- Filesystem data is ephemeral (RAMFS); process restarts wipe all state.
+### 2. Native Module Privilege Isolation
+- Native `.cmod` / `kmod://` modules currently execute in `EL1` (shared kernel address space) for zero-copy performance, constrained cooperatively via `QuotaAllocator` and scoped `CapId`s.
+- **Planned**: Keep `EL1` for trusted core drivers, and explore `EL0` address-space isolation or Wasm Component Model / SFI sandboxing for untrusted third-party drivers.
 
-### 4. Interface Scope
-- Only **UFSI v1** is implemented. UTI, UMI, and UNI are reserved interface numbers in the envelope but not implemented.
-- Filesystem namespace is flat (`/filename`). Subdirectories and hierarchical traversal are deferred.
-- Only inline data references (`inline_bytes`) are implemented; shared-memory and kernel memory object transfers are reserved enum values.
+### 3. Transport Encryption & Distributed Clustering
+- Hosted TCP transport carries unencrypted `CLRS` frames (default binds to `127.0.0.1`). Production cross-host deployments need TLS 1.3 or WireGuard transport encapsulation.
+- No distributed consensus (Raft/Paxos), cross-node capability delegation, or replicated storage yet.
+
+### 4. Filesystem & Memory Interfaces
+- `UFSI v1` currently uses a flat path namespace (`/filename`) backed by in-memory `RamFs` (ephemeral across reboots).
+- **Planned**: Hierarchical directories, persistent block storage driver (`virtio-blk` + filesystem `.cmod`), **`UMI v1`** (`InterfaceId.umi = 3`), and zero-copy `DataRefKind` transfers (shared memory / page-grant descriptors instead of inline payloads).
+
+### 5. Multi-Core SMP Scheduling
+- `Kernel.step()` and the UTI scheduler currently run deterministically on a single core (`M=1:N`).
+- **Planned**: Multi-core `M:N` work-stealing across secondary `aarch64` cores booted via `PSCI_CPU_ON`.

@@ -39,7 +39,7 @@ Every Cellaris message frame consists of a fixed **40-byte header** followed by 
 | 0 | 4 | Magic | `[4]u8` | Fixed ASCII string `"CLRS"`. Reject if mismatch. |
 | 4 | 1 | Version | `u8` | Core protocol version; must equal `1`. |
 | 5 | 1 | Category | `u8` | Message semantic category (see below). |
-| 6 | 2 | Interface | `u16` | Interface identifier (e.g. `1` for UFSI). |
+| 6 | 2 | Interface | `u16` | Interface identifier (`0=auth`, `1=ufsi`, `2=uti`, `3=umi`, `4=uni`, `5=uci`, `6=upi`, `7=uconi`, `8=usvc`). |
 | 8 | 2 | Interface Version | `u16` | Interface version (e.g. `1` for UFSI v1). |
 | 10 | 2 | Opcode | `u16` | Operation within the interface. |
 | 12 | 8 | Operation ID | `u64` | Correlation ID chosen by requester. Non-zero, except for `NOTIFICATION` where it must be `0`. |
@@ -68,6 +68,7 @@ Sent inside `FAILURE` payloads (`u16` little-endian):
  6 = unknown_endpoint              21 = resource_exhausted
  7 = busy (backpressure)           22 = internal_error
  8 = unavailable (stopping)        23 = invalid_argument
+ 9 = unauthenticated               24 = channel_closed
 ```
 
 ## 5. Security and Framing Rules

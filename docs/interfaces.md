@@ -154,14 +154,19 @@ Empty (0 bytes). Atomically renames `old_path` to `new_path`, replacing `new_pat
 
 ---
 
-## 3. Extensibility Model
+## 3. Extensibility Model & Related Interfaces
 
-The protocol defines interface numbers and data reference kinds reserved for future system services:
-- `uti (2)`: Unified Threading Interface
-- `umi (3)`: Unified Memory Interface
-- `uni (4)`: Unified Networking Interface
+`UFSI v1` (`InterfaceId = 1`) shares the Layer A `CLRS` envelope with the rest of the Cellaris protocol family:
+- `auth (0)`: Core HMAC-SHA256 session authentication handshake ([auth-and-uci.md](auth-and-uci.md))
+- `uti (2)`: Unified Threading Interface — goroutines, channels, and `select` ([uti-goroutines.md](uti-goroutines.md))
+- `umi (3)`: Unified Memory Interface *(reserved for future use)*
+- `uni (4)`: Unified Networking Interface — async TCP sockets ([uni-web-server.md](uni-web-server.md))
+- `uci (5)`: Unified Configuration Interface — scoped KV store ([auth-and-uci.md](auth-and-uci.md))
+- `upi (6)`: Unified Process & Service Interface — kernel service manager ([kernel-upi.md](kernel-upi.md))
+- `uconi (7)`: Unified Console Interface — terminal I/O capability ([kernel-upi.md](kernel-upi.md))
+- `usvc (8)`: Unified Service Provider Interface — user-space Wasm provider server port ([kernel-upi.md](kernel-upi.md))
+
+Non-inline `DataRefKind` values remain reserved for future zero-copy transfers without changing framing or opcodes:
 - `data_ref_kind = 1`: Shared memory region descriptor
 - `data_ref_kind = 2`: Kernel memory object capability
 - `data_ref_kind = 3`: Remote stream descriptor
-
-These can be implemented in future revisions without changing the Layer B runtime, framing, or envelope.

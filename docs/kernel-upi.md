@@ -26,6 +26,18 @@ Exposed to authorized guests (such as `cellsh.wasm` or an orchestrator) through 
 | `5` | `STOP` | `service_id` | `(empty)` | `delete` |
 | `6` | `LOGS` | `service_id \| offset \| max_len` | `total_len \| data` | `read` |
 | `7` | `RESTART` | `service_id` | `(empty)` | `write` |
+| `8` | `REGISTER` | `kind_hint \| restart_hint \| name \| module_path` | `summary text` | `write` |
+| `9` | `INSPECT` | `target (module path or service name)` | `manifest / unit summary` | `read` |
+| `10` | `BIND` | `service \| port \| target_uri \| scope \| rights_override` | `binding summary` | `write` |
+| `11` | `UNBIND` | `service \| port` | `(empty)` | `write` |
+| `12` | `PROVIDERS` | `(empty)` | `formatted provider table` | `list` / `read` |
+| `13` | `CREATE_VOLUME` | `volume_name` | `summary text` | `write` |
+| `14` | `SET_DEFAULT` | `interface_id \| target_uri` | `(empty)` | `admin` / `write` |
+| `15` | `START_UNIT` | `service_name` | `service_id` | `write` |
+| `16` | `LOAD_MODULE` | `module_path \| alias` | `loaded module summary` | `admin` / `write` |
+| `17` | `UNLOAD_MODULE` | `module_name` | `(empty)` | `admin` / `delete` |
+| `18` | `LIST_MODULES` | `(empty)` | `formatted native module table` | `list` / `read` |
+| `19` | `CLONE_UNIT` | `kind_hint \| restart_hint \| source_name \| new_name` | `cloned unit summary` | `write` |
 
 ## 3. Clean Preemptive Stopping
 

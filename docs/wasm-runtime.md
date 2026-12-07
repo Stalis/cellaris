@@ -13,18 +13,21 @@ In Cellaris, user programs are **not** native ELF/Mach-O binaries with ambient a
 
 ## 2. The Cellaris Host ABI (`module = "cellaris"`)
 
-Only 8 host functions exist. All system interfaces (UFSI today; UTI, UMI, UNI in the future) run strictly on top of these primitives without adding new syscalls:
+Only **9 host functions** exist. All system interfaces (`UFSI`, `UTI`, `UNI`, `UCI`, `UPI`, `UConI`, `USVC`) run strictly on top of these primitives without adding new syscalls:
 
 | Function | Signature | Description |
 |---|---|---|
 | `cap_count` | `() -> i32` | Number of capabilities granted to this guest. |
 | `cap_info` | `(cap_id: i32, out_ptr: i32) -> i32` | Writes 8 bytes `[interface_id: u16, interface_version: u16, reserved: u32]`. |
+| `cap_port` | `(cap_id: i32, out_ptr: i32, out_cap: i32) -> i32` | Writes the UTF-8 named port bound to `cap_id` (e.g. `"default"`, `"logs"`, `"output"`); returns byte length. |
 | `submit` | `(cap_id: i32, opcode: i32, req_ptr: i32, req_len: i32, out_op_id_ptr: i32) -> i32` | Submits an async Cellaris request on `cap_id`; writes `u64` `OperationId`. |
 | `poll` | `(cap_id: i32, op_id: i64) -> i32` | Non-blocking state query (`PollState` or negative `AbiStatus`). |
 | `wait` | `(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: i32, out_buf_cap: i32, out_meta_ptr: i32) -> i32` | Blocks until completion/failure/unknown; writes payload + 12-byte metadata `[kind: u32, len_or_code: u32, accepted: u32]`. |
 | `wait_any` | `(cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) -> i32` | Waits for any operation on `cap_id` in completion order; writes `u64` `OperationId`. |
 | `abandon` | `(cap_id: i32, op_id: i64) -> i32` | Drops local tracking of an in-flight operation. |
 | `log` | `(ptr: i32, len: i32) -> i32` | Bounded diagnostic log output (controlled by host). |
+
+Wasm service binaries may also embed a compile-time validated UTF-8 TOML manifest in Wasm Custom Section `"cellaris.manifest"` (see [kernel-upi.md](kernel-upi.md)) and export protocol providers to peer services via **`USVC v1`**.
 
 ## 3. Usage
 

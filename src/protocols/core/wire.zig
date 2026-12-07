@@ -39,9 +39,11 @@ pub const InterfaceId = enum(u16) {
     auth = 0,
     /// Unified FileSystem Interface.
     ufsi = 1,
-    // Reserved for future interfaces; not implemented.
+    /// Unified Threading Interface (goroutines, channels, select).
     uti = 2,
+    /// Unified Memory Interface (reserved for future use).
     umi = 3,
+    /// Unified Networking Interface (async TCP sockets).
     uni = 4,
     /// Unified Configuration Interface (key-value config with scope auth).
     uci = 5,
