@@ -153,7 +153,10 @@ fn svcHelp() void {
         \\  svc config <svc> set|get|del|list ...   Manage service config (<svc>.<key> in UCI)
         \\  svc providers                           List all service providers & default routes
         \\  svc set-default <proto> <uri>           Change default provider for <proto>://default
-        \\  svc volume create <name>                Create an isolated RamFs volume (ufsi://<name>)
+        \\  svc modules                             List static (kmod://) & loaded dynamic (.cmod) modules
+        \\  svc load <path.cmod> [--as <name>]      Dynamically load a native .cmod kernel module
+        \\  svc unload <name>                       Unload an unused dynamic .cmod kernel module
+        \\  svc volume create <name>                Alias for registering & starting kmod://ramfs <name>
         \\  svc start <name> [&]                    Start a registered/defined unit
         \\  svc stop <name|sid>                     Stop a running service (UPI.STOP)
         \\  svc restart <name|sid> [&]              Restart an existing service keeping its grants
@@ -190,6 +193,12 @@ fn cmdSvc(args: [][]const u8) void {
         svcConfig(rest);
     } else if (std.mem.eql(u8, sub, "providers")) {
         svcProviders();
+    } else if (std.mem.eql(u8, sub, "modules") or std.mem.eql(u8, sub, "mods")) {
+        svcModules();
+    } else if (std.mem.eql(u8, sub, "load")) {
+        svcLoad(rest);
+    } else if (std.mem.eql(u8, sub, "unload")) {
+        svcUnload(rest);
     } else if (std.mem.eql(u8, sub, "set-default")) {
         svcSetDefault(rest);
     } else if (std.mem.eql(u8, sub, "volume") or std.mem.eql(u8, sub, "vol")) {
@@ -628,6 +637,7 @@ fn svcDefine(args: [][]const u8) void {
 }
 
 fn normalizeModPath(raw: []const u8, buf: []u8) []const u8 {
+    if (std.mem.startsWith(u8, raw, "kmod://")) return raw;
     if (raw.len > 0 and raw[0] == '/') return raw;
     return std.fmt.bufPrint(buf, "/{s}", .{raw}) catch raw;
 }
@@ -698,7 +708,8 @@ fn svcInspect(args: [][]const u8) void {
         return;
     }
     var path_buf: [upi.max_module_len]u8 = undefined;
-    const target = if (std.mem.endsWith(u8, args[0], ".wasm") and args[0][0] != '/')
+    const target = if ((std.mem.endsWith(u8, args[0], ".wasm") or std.mem.endsWith(u8, args[0], ".cmod")) and
+        !std.mem.startsWith(u8, args[0], "kmod://") and args[0][0] != '/')
         normalizeModPath(args[0], &path_buf)
     else
         args[0];
@@ -904,6 +915,58 @@ fn svcSetDefault(args: [][]const u8) void {
     g_con.printFmt("default {s}://default -> {s}\n", .{ args[0], args[1] });
 }
 
+fn svcModules() void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    var out_buf: [4096]u8 = undefined;
+    const table = proc.listModules(&out_buf) catch |err| {
+        g_con.printFmt("svc modules failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(table) catch {};
+}
+
+fn svcLoad(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc load <path.cmod> [--as <name>]\n") catch {};
+        return;
+    }
+    var path_buf: [upi.max_module_len]u8 = undefined;
+    const path = normalizeModPath(args[0], &path_buf);
+    var alias: []const u8 = "";
+    if (args.len >= 3 and (std.mem.eql(u8, args[1], "--as") or std.mem.eql(u8, args[1], "--name"))) {
+        alias = args[2];
+    }
+    var out_buf: [2048]u8 = undefined;
+    const summary = proc.loadModule(path, alias, &out_buf) catch |err| {
+        g_con.printFmt("svc load failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(summary) catch {};
+}
+
+fn svcUnload(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc unload <name>\n") catch {};
+        return;
+    }
+    proc.unloadModule(args[0]) catch |err| {
+        g_con.printFmt("svc unload failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("unloaded module '{s}'\n", .{args[0]});
+}
+
 fn svcVolume(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
@@ -913,11 +976,22 @@ fn svcVolume(args: [][]const u8) void {
         g_con.write("usage: svc volume create <name>\n") catch {};
         return;
     }
-    proc.createVolume(args[1]) catch |err| {
+    // Convenience alias over `svc register kmod://ramfs --name <name>` + `svc start <name>`.
+    var out_buf: [1024]u8 = undefined;
+    _ = proc.register(.{
+        .kind_hint = 2,
+        .restart_hint = 2,
+        .name = args[1],
+        .module_path = "kmod://ramfs",
+    }, &out_buf) catch |err| {
         g_con.printFmt("svc volume create failed: {s}\n", .{@errorName(err)});
         return;
     };
-    g_con.printFmt("created volume ufsi://{s}\n", .{args[1]});
+    _ = proc.startUnit(args[1]) catch |err| {
+        g_con.printFmt("svc volume start failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("created volume ufsi://{s} (via kmod://ramfs)\n", .{args[1]});
 }
 
 fn svcStart(args: [][]const u8) void {

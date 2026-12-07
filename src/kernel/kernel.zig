@@ -34,7 +34,9 @@ const uconi = @import("../protocols/uconi/v1.zig");
 const usvc = @import("../protocols/usvc/v1.zig");
 const manifest_mod = @import("../protocols/core/manifest.zig");
 const ramfs = @import("../services/ramfs/ramfs.zig");
+const ramfs_kmod = @import("../services/ramfs/ramfs_kmod.zig");
 const kvconfig = @import("../services/kvconfig/kvconfig.zig");
+const kvconfig_kmod = @import("../services/kvconfig/kvconfig_kmod.zig");
 const netd = if (pal.has_host_net) @import("../services/netd/netd.zig") else struct {};
 const uconi_srv = @import("../services/uconi/uconi.zig");
 const exec_host = @import("../exec/host.zig");
@@ -43,6 +45,10 @@ const wasm_mod = @import("../exec/wasm/module.zig");
 const wasm_vm = @import("../exec/wasm/vm.zig");
 const quota_mod = @import("quota.zig");
 const channel_mod = @import("channel.zig");
+const kmod_abi = @import("kmod_abi.zig");
+const dyn_loader = @import("dyn_loader.zig");
+
+extern fn cellaris_static_c_memfs_v1() callconv(.c) *const kmod_abi.ModuleDesc;
 
 pub const KernelOptions = struct {
     /// Master HMAC secret for internal kernel capability minting.
@@ -60,6 +66,8 @@ pub const KernelOptions = struct {
     clock: ?pal.Clock = null,
     /// Optional console service backing `InterfaceId.uconi`.
     console: ?*uconi_srv.ConsoleService = null,
+    /// Allow dynamically loading `.cmod` native kernel modules from UFSI.
+    allow_dynamic_native_modules: bool = true,
 };
 
 pub const StepStatus = enum {
@@ -110,6 +118,30 @@ const KvBinding = struct {
     ep: exec_host.LocalEndpoint,
 };
 
+const NativeModuleBacking = union(enum) {
+    static,
+    dynamic: dyn_loader.DynamicHandle,
+};
+
+const LoadedNativeModule = struct {
+    name: []u8,
+    source_path: []u8,
+    desc: *const kmod_abi.ModuleDesc,
+    manifest: manifest_mod.Manifest,
+    backing: NativeModuleBacking,
+    refcount: usize = 0,
+
+    fn deinit(self: *LoadedNativeModule, kern: *Kernel) void {
+        switch (self.backing) {
+            .static => {},
+            .dynamic => |*dh| dh.unload(kern.gpa, kern.host_io),
+        }
+        kern.gpa.free(self.name);
+        kern.gpa.free(self.source_path);
+        kern.gpa.destroy(self);
+    }
+};
+
 const ProviderTarget = union(enum) {
     builtin_ramfs: *ramfs.RamFs,
     builtin_kv: void,
@@ -117,6 +149,7 @@ const ProviderTarget = union(enum) {
     builtin_upi: void,
     builtin_uconi: void,
     wasm_channel: *channel_mod.ProviderChannel,
+    native_port: *kmod_abi.NativePort,
 };
 
 const ProviderEntry = struct {
@@ -128,8 +161,10 @@ const ProviderEntry = struct {
     target: ProviderTarget,
 
     fn deinit(self: *ProviderEntry, gpa: std.mem.Allocator) void {
-        if (self.target == .wasm_channel) {
-            self.target.wasm_channel.deinit();
+        switch (self.target) {
+            .wasm_channel => |ch| ch.deinit(),
+            .native_port => |np| np.deinit(),
+            else => {},
         }
         gpa.free(self.provider_name);
         gpa.free(self.port_name);
@@ -153,6 +188,7 @@ const PortBinding = struct {
 const RegisteredService = struct {
     name: []u8,
     module_path: []u8,
+    is_native: bool = false,
     kind: upi.ServiceKind,
     restart_policy: upi.RestartPolicy,
     manifest: ?manifest_mod.Manifest = null,
@@ -181,10 +217,11 @@ const RegisteredService = struct {
     }
 };
 
-/// Live execution state for a single running Wasm service attempt.
-/// Heap-allocated so internal pointers (`&quota`, `&host_env`, bindings, `&mod`, `&inst`) stay stable.
+/// Live execution state for a single running Wasm or Native service attempt.
+/// Heap-allocated so internal pointers (`&quota`, `&host_env`, bindings, `&mod`, `&inst`, `&native_bridge`) stay stable.
 const ServiceRuntime = struct {
     quota: quota_mod.QuotaAllocator,
+    is_native: bool = false,
     has_mod: bool = false,
     mod: wasm_mod.Module = undefined,
     has_host: bool = false,
@@ -194,23 +231,48 @@ const ServiceRuntime = struct {
     kv_bindings: std.ArrayListUnmanaged(*KvBinding) = .empty,
     net_bindings: if (pal.has_host_net) std.ArrayListUnmanaged(*netd.NetService) else void = if (pal.has_host_net) .empty else {},
     consumer_sessions: std.ArrayListUnmanaged(*channel_mod.ConsumerSession) = .empty,
+    native_consumer_sessions: std.ArrayListUnmanaged(*kmod_abi.NativeConsumerSession) = .empty,
     provided_channels: std.ArrayListUnmanaged(*channel_mod.ProviderChannel) = .empty,
+    provided_native_ports: std.ArrayListUnmanaged(*kmod_abi.NativePort) = .empty,
     upi_sess: ?*UpiSession = null,
     con_sess: ?*uconi_srv.ConsoleSession = null,
+
+    // Native kernel module execution state
+    native_mod: ?*LoadedNativeModule = null,
+    native_bridge: kmod_abi.NativeHostBridge = undefined,
+    native_instance: ?*anyopaque = null,
 
     has_inst: bool = false,
     inst: wasm_vm.Instance = undefined,
     sched: ?*scheduler.Scheduler = null,
 
     fn deinit(rt: *ServiceRuntime, kern: *Kernel) void {
-        // Deactivate any provided IPC channels first so waiting consumers fail cleanly.
+        // Deactivate any provided IPC/native ports first so consumers fail cleanly.
         for (rt.provided_channels.items) |ch| ch.deactivate();
         rt.provided_channels.deinit(kern.gpa);
+        for (rt.provided_native_ports.items) |np| np.deactivate();
+        rt.provided_native_ports.deinit(kern.gpa);
+
+        // Destroy native module instance BEFORE tearing down host_env / quota.
+        if (rt.native_instance) |inst| {
+            if (rt.native_mod) |nm| {
+                nm.desc.destroy(inst);
+            }
+            rt.native_instance = null;
+        }
+        if (rt.native_mod) |nm| {
+            kern.mutex.lock();
+            if (nm.refcount > 0) nm.refcount -= 1;
+            kern.mutex.unlock();
+            rt.native_mod = null;
+        }
 
         if (rt.sched) |s| s.deinit();
         if (rt.has_inst) rt.inst.deinit();
         if (rt.con_sess) |cs| cs.deinit();
         if (rt.upi_sess) |us| us.deinit();
+        for (rt.native_consumer_sessions.items) |ncs| ncs.deinit();
+        rt.native_consumer_sessions.deinit(kern.gpa);
         for (rt.consumer_sessions.items) |cs| cs.deinit();
         rt.consumer_sessions.deinit(kern.gpa);
         if (comptime pal.has_host_net) {
@@ -693,6 +755,49 @@ pub const UpiSession = struct {
                 const enc = upi.encodeResult(.{ .start_unit = sid }, &enc_buf) catch unreachable;
                 self.completeOpLocked(slot, enc);
             },
+            .load_module => |r| {
+                if (!self.principal.hasRight(.admin) and !self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.loadDynamicModule(r.path, r.alias, &txt_buf) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .load_module = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
+            .unload_module => |r| {
+                if (!self.principal.hasRight(.admin) and !self.principal.hasRight(.delete)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                self.kernel.unloadDynamicModule(r.name) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                self.completeOpLocked(slot, &.{});
+            },
+            .list_modules => {
+                if (!self.principal.hasRight(.list) and !self.principal.hasRight(.read)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.formatModules(&txt_buf) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .list_modules = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
         }
         return op_id;
     }
@@ -700,6 +805,7 @@ pub const UpiSession = struct {
     fn mapRegErr(err: anyerror) wire.ErrorCode {
         return switch (err) {
             error.NotFound => .not_found,
+            error.ModuleBusy => .busy,
             error.PermissionDenied, error.IncompatibleCapabilities => .permission_denied,
             error.OutOfMemory, error.ResourceExhausted => .resource_exhausted,
             else => .invalid_argument,
@@ -726,6 +832,8 @@ pub const Kernel = struct {
     services: std.ArrayListUnmanaged(*ServiceRecord) = .empty,
     /// Registered manifest-driven service units and their port bindings.
     registered: std.ArrayListUnmanaged(*RegisteredService) = .empty,
+    /// Loaded native kernel modules (static `kmod://` + dynamic `.cmod`).
+    native_modules: std.ArrayListUnmanaged(*LoadedNativeModule) = .empty,
     /// Unified service provider registry (`<proto>://<provider>[/<port>]`).
     providers: std.ArrayListUnmanaged(*ProviderEntry) = .empty,
     /// Default provider per `InterfaceId` (indexed 0..8, used for `<proto>://default`).
@@ -771,6 +879,11 @@ pub const Kernel = struct {
         }
         try k.addProvider(.upi, upi.version, "kernel", "default", auth.Rights.all, .builtin_upi, true);
         try k.addProvider(.uconi, uconi.version, "kernel", "default", auth.Rights.all, .builtin_uconi, true);
+
+        // Register built-in static native kernel modules (`kmod://...`)
+        try k.registerStaticModule("ramfs", &ramfs_kmod.descriptor);
+        try k.registerStaticModule("kvconfig", &kvconfig_kmod.descriptor);
+        try k.registerStaticModule("c-memfs", cellaris_static_c_memfs_v1());
         return k;
     }
 
@@ -802,6 +915,8 @@ pub const Kernel = struct {
         self.registered.deinit(self.gpa);
         for (self.providers.items) |p| p.deinit(self.gpa);
         self.providers.deinit(self.gpa);
+        for (self.native_modules.items) |nm| nm.deinit(self);
+        self.native_modules.deinit(self.gpa);
         var vit = self.volumes.iterator();
         while (vit.next()) |kv| {
             self.gpa.free(kv.key_ptr.*);
@@ -932,10 +1047,17 @@ pub const Kernel = struct {
         return s;
     }
 
-    /// Registers a new managed Wasm service (`.oneshot` or `.daemon`) in `.starting` state.
+    fn validModuleSpec(path: []const u8) bool {
+        if (std.mem.startsWith(u8, path, "kmod://")) {
+            return path.len > "kmod://".len and path.len <= upi.max_module_len;
+        }
+        return ufsi.validPath(path);
+    }
+
+    /// Registers a new managed Wasm or native service (`.oneshot` or `.daemon`) in `.starting` state.
     /// Execution begins on the next `Kernel.step()`.
     pub fn spawnService(self: *Kernel, req: upi.SpawnRequest) !upi.ServiceId {
-        if (req.kind == .kernel or !auth.validSubject(req.name) or !ufsi.validPath(req.module_path)) {
+        if (req.kind == .kernel or !auth.validSubject(req.name) or !validModuleSpec(req.module_path)) {
             return error.InvalidArgument;
         }
 
@@ -1487,6 +1609,188 @@ pub const Kernel = struct {
         return null;
     }
 
+    fn findNativePortLocked(self: *const Kernel, provider_name: []const u8, port_name: []const u8) ?*kmod_abi.NativePort {
+        for (self.providers.items) |p| {
+            if (p.target != .native_port) continue;
+            if (std.mem.eql(u8, p.provider_name, provider_name) and std.mem.eql(u8, p.port_name, port_name)) {
+                return p.target.native_port;
+            }
+        }
+        return null;
+    }
+
+    fn isProviderActiveLocked(self: *const Kernel, provider_name: []const u8, port_name: []const u8) bool {
+        if (self.findProviderChannelLocked(provider_name, port_name)) |ch| return ch.isActive();
+        if (self.findNativePortLocked(provider_name, port_name)) |np| return np.isActive();
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Kernel Module Registry (static `kmod://` + dynamic `.cmod`)
+    // -------------------------------------------------------------------------
+
+    /// Registers a compile-time static native kernel module (`kmod://<name>`).
+    pub fn registerStaticModule(self: *Kernel, name: []const u8, desc: *const kmod_abi.ModuleDesc) !void {
+        if (!auth.validSubject(name) or desc.abi_version != kmod_abi.abi_version) {
+            return error.InvalidArgument;
+        }
+        const m = try manifest_mod.parse(desc.manifestSlice());
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const nm = try self.gpa.create(LoadedNativeModule);
+        errdefer self.gpa.destroy(nm);
+        const name_copy = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(name_copy);
+        const src_copy = try std.fmt.allocPrint(self.gpa, "kmod://{s}", .{name});
+        errdefer self.gpa.free(src_copy);
+
+        nm.* = .{
+            .name = name_copy,
+            .source_path = src_copy,
+            .desc = desc,
+            .manifest = m,
+            .backing = .static,
+        };
+        try self.native_modules.append(self.gpa, nm);
+    }
+
+    fn findNativeModuleLocked(self: *const Kernel, spec: []const u8) ?*LoadedNativeModule {
+        const lookup_name = if (std.mem.startsWith(u8, spec, "kmod://"))
+            spec["kmod://".len..]
+        else
+            spec;
+
+        for (self.native_modules.items) |nm| {
+            if (std.mem.eql(u8, nm.name, lookup_name) or std.mem.eql(u8, nm.source_path, spec)) {
+                return nm;
+            }
+        }
+        return null;
+    }
+
+    /// Loads a dynamically compiled native `.cmod` module from UFSI (`dlopen` on host,
+    /// in-kernel ELF64 PIC loader with I-cache sync on bare-metal `aarch64`).
+    pub fn loadDynamicModule(self: *Kernel, ufsi_path: []const u8, alias: []const u8, out_summary: []u8) ![]const u8 {
+        if (!self.options.allow_dynamic_native_modules) return error.PermissionDenied;
+        if (!ufsi.validPath(ufsi_path)) return error.InvalidArgument;
+
+        const bytes = self.readModuleFromFs(ufsi_path) catch return error.NotFound;
+        defer self.gpa.free(bytes);
+
+        var handle = try dyn_loader.DynamicHandle.load(self.gpa, self.host_io, bytes);
+        errdefer handle.unload(self.gpa, self.host_io);
+
+        const m = try manifest_mod.parse(handle.desc.manifestSlice());
+        const mod_name = if (alias.len > 0) alias else m.id();
+        if (!auth.validSubject(mod_name)) return error.InvalidArgument;
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // Check for existing module with the same name
+        for (self.native_modules.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing.name, mod_name)) {
+                if (existing.backing == .static) return error.PermissionDenied;
+                if (existing.refcount > 0) return error.ModuleBusy;
+                self.removeRegisteredForModuleLocked(existing.name, existing.source_path);
+                _ = self.native_modules.orderedRemove(idx);
+                existing.deinit(self);
+                break;
+            }
+        }
+
+        const nm = try self.gpa.create(LoadedNativeModule);
+        errdefer self.gpa.destroy(nm);
+        const name_copy = try self.gpa.dupe(u8, mod_name);
+        errdefer self.gpa.free(name_copy);
+        const src_copy = try self.gpa.dupe(u8, ufsi_path);
+        errdefer self.gpa.free(src_copy);
+
+        nm.* = .{
+            .name = name_copy,
+            .source_path = src_copy,
+            .desc = handle.desc,
+            .manifest = m,
+            .backing = .{ .dynamic = handle },
+        };
+        try self.native_modules.append(self.gpa, nm);
+
+        return std.fmt.bufPrint(out_summary, "loaded native module '{s}' from {s} (abi=v{d}, provides={d}, depends={d})\n", .{
+            nm.name,
+            nm.source_path,
+            nm.desc.abi_version,
+            nm.manifest.provides().len,
+            nm.manifest.depends().len,
+        }) catch out_summary[0..0];
+    }
+
+    fn removeRegisteredForModuleLocked(self: *Kernel, mod_name: []const u8, mod_src: []const u8) void {
+        var i: usize = 0;
+        while (i < self.registered.items.len) {
+            const reg = self.registered.items[i];
+            const matches_kmod = std.mem.startsWith(u8, reg.module_path, "kmod://") and
+                std.mem.eql(u8, reg.module_path["kmod://".len..], mod_name);
+            if (reg.is_native and (std.mem.eql(u8, reg.module_path, mod_src) or matches_kmod)) {
+                self.removeProvidersForServiceLocked(reg.name);
+                _ = self.registered.orderedRemove(i);
+                reg.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Unloads a dynamically loaded `.cmod` module if no active service instances reference it.
+    pub fn unloadDynamicModule(self: *Kernel, name: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const target_name = if (std.mem.startsWith(u8, name, "kmod://")) name["kmod://".len..] else name;
+        for (self.native_modules.items, 0..) |nm, idx| {
+            if (std.mem.eql(u8, nm.name, target_name) or std.mem.eql(u8, nm.source_path, name)) {
+                if (nm.backing == .static) return error.PermissionDenied;
+                if (nm.refcount > 0) return error.ModuleBusy;
+                self.removeRegisteredForModuleLocked(nm.name, nm.source_path);
+                _ = self.native_modules.orderedRemove(idx);
+                nm.deinit(self);
+                return;
+            }
+        }
+        return error.NotFound;
+    }
+
+    pub fn formatModules(self: *Kernel, out: []u8) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var pos: usize = 0;
+        pos += (std.fmt.bufPrint(out[pos..], "MODULE           KIND     REFS  PROVIDES               SOURCE\n", .{}) catch return out[0..pos]).len;
+        for (self.native_modules.items) |nm| {
+            const kind_str: []const u8 = switch (nm.backing) {
+                .static => "static",
+                .dynamic => "dynamic",
+            };
+            var pbuf: [64]u8 = undefined;
+            var plen: usize = 0;
+            for (nm.manifest.provides(), 0..) |*pr, idx| {
+                const sep: []const u8 = if (idx > 0) "," else "";
+                const piece = std.fmt.bufPrint(pbuf[plen..], "{s}{s}/{s}", .{ sep, pr.interface.name(), pr.port() }) catch break;
+                plen += piece.len;
+            }
+            const prov_str: []const u8 = if (plen > 0) pbuf[0..plen] else "-";
+            pos += (std.fmt.bufPrint(out[pos..], "{s:<16} {s:<8} {d:<5} {s:<22} {s}\n", .{
+                nm.name,
+                kind_str,
+                nm.refcount,
+                prov_str,
+                nm.source_path,
+            }) catch return out[0..pos]).len;
+        }
+        return out[0..pos];
+    }
+
     pub fn setDefaultProvider(self: *Kernel, iface: wire.InterfaceId, target_uri: []const u8) error{ NotFound, InvalidArgument }!void {
         const idx = @intFromEnum(iface);
         if (idx >= self.default_providers.len) return error.InvalidArgument;
@@ -1513,7 +1817,7 @@ pub const Kernel = struct {
         var i: usize = 0;
         while (i < self.providers.items.len) {
             const p = self.providers.items[i];
-            if (p.target == .wasm_channel and std.mem.eql(u8, p.provider_name, service_name)) {
+            if ((p.target == .wasm_channel or p.target == .native_port) and std.mem.eql(u8, p.provider_name, service_name)) {
                 // Reset default pointer if it referenced this provider
                 const idx = @intFromEnum(p.interface);
                 if (idx < self.default_providers.len and self.default_providers[idx] == p) {
@@ -1533,20 +1837,59 @@ pub const Kernel = struct {
         }
     }
 
-    /// Registers a service from a `.wasm` binary stored in UFSI, parsing its embedded
-    /// `"cellaris.manifest"` custom section, creating IPC provider ports for `[[provides]]`,
-    /// and auto-binding `default` required dependencies to `<proto>://default`.
+    /// Registers a service from either a `.wasm` binary stored in UFSI, a static native
+    /// kernel module (`kmod://<name>`), or a loaded/loadable dynamic `.cmod` binary.
+    /// Parses its embedded manifest, creates provider ports for `[[provides]]`, and
+    /// auto-binds required `default` dependencies to `<proto>://default`.
     pub fn registerService(self: *Kernel, req: upi.RegisterRequest, out_summary: []u8) ![]const u8 {
-        if (!auth.validSubject(req.name) or !ufsi.validPath(req.module_path)) {
+        if (!auth.validSubject(req.name) or !validModuleSpec(req.module_path)) {
             return error.InvalidArgument;
         }
-        const wasm_bytes = self.readModuleFromFs(req.module_path) catch return error.NotFound;
-        defer self.gpa.free(wasm_bytes);
 
-        const parsed_manifest: ?manifest_mod.Manifest = if (wasm_mod.extractManifestToml(wasm_bytes)) |toml|
-            try manifest_mod.parse(toml)
-        else
-            null;
+        // Check if this refers to a native kernel module (`kmod://...` or `.cmod`)
+        var is_native = false;
+        var parsed_manifest: ?manifest_mod.Manifest = null;
+
+        if (std.mem.startsWith(u8, req.module_path, "kmod://")) {
+            self.mutex.lock();
+            const nm = self.findNativeModuleLocked(req.module_path);
+            if (nm) |found| {
+                is_native = true;
+                parsed_manifest = found.manifest;
+            }
+            self.mutex.unlock();
+            if (!is_native) return error.NotFound;
+        } else if (std.mem.endsWith(u8, req.module_path, ".cmod")) {
+            // Check already loaded, otherwise auto-load from UFSI if allowed
+            self.mutex.lock();
+            const existing_nm = self.findNativeModuleLocked(req.module_path);
+            if (existing_nm) |found| {
+                is_native = true;
+                parsed_manifest = found.manifest;
+            }
+            self.mutex.unlock();
+
+            if (!is_native) {
+                var tmp_sum: [512]u8 = undefined;
+                _ = try self.loadDynamicModule(req.module_path, "", &tmp_sum);
+                self.mutex.lock();
+                const loaded_nm = self.findNativeModuleLocked(req.module_path);
+                if (loaded_nm) |found| {
+                    is_native = true;
+                    parsed_manifest = found.manifest;
+                }
+                self.mutex.unlock();
+                if (!is_native) return error.NotFound;
+            }
+        } else {
+            const wasm_bytes = self.readModuleFromFs(req.module_path) catch return error.NotFound;
+            defer self.gpa.free(wasm_bytes);
+
+            parsed_manifest = if (wasm_mod.extractManifestToml(wasm_bytes)) |toml|
+                try manifest_mod.parse(toml)
+            else
+                null;
+        }
 
         const kind: upi.ServiceKind = switch (req.kind_hint) {
             1 => .oneshot,
@@ -1594,6 +1937,7 @@ pub const Kernel = struct {
         reg.* = .{
             .name = name_copy,
             .module_path = mod_copy,
+            .is_native = is_native,
             .kind = kind,
             .restart_policy = restart_policy,
             .manifest = parsed_manifest,
@@ -1601,24 +1945,44 @@ pub const Kernel = struct {
         errdefer reg.deinit(self.gpa);
 
         if (parsed_manifest) |*m| {
-            // Register IPC provider channels for every `[[provides]]` port
+            // Register provider ports (`NativePort` for native modules, `ProviderChannel` for Wasm)
             for (m.provides()) |*prov| {
-                const ch = try channel_mod.ProviderChannel.init(
-                    self.gpa,
-                    prov.interface,
-                    prov.interface_version,
-                    prov.rights,
-                );
-                errdefer ch.deinit();
-                try self.addProvider(
-                    prov.interface,
-                    prov.interface_version,
-                    req.name,
-                    prov.port(),
-                    prov.rights,
-                    .{ .wasm_channel = ch },
-                    false,
-                );
+                if (is_native) {
+                    const np = try kmod_abi.NativePort.init(
+                        self.gpa,
+                        prov.port(),
+                        prov.interface,
+                        prov.interface_version,
+                        prov.rights,
+                    );
+                    errdefer np.deinit();
+                    try self.addProvider(
+                        prov.interface,
+                        prov.interface_version,
+                        req.name,
+                        prov.port(),
+                        prov.rights,
+                        .{ .native_port = np },
+                        false,
+                    );
+                } else {
+                    const ch = try channel_mod.ProviderChannel.init(
+                        self.gpa,
+                        prov.interface,
+                        prov.interface_version,
+                        prov.rights,
+                    );
+                    errdefer ch.deinit();
+                    try self.addProvider(
+                        prov.interface,
+                        prov.interface_version,
+                        req.name,
+                        prov.port(),
+                        prov.rights,
+                        .{ .wasm_channel = ch },
+                        false,
+                    );
+                }
             }
 
             // Auto-bind required `"default"` ports to `<proto>://default` if a default provider exists.
@@ -1797,7 +2161,8 @@ pub const Kernel = struct {
                 g_count += 1;
             }
 
-            // 2. Wire every `[[provides]]` port as a USVC v1 server capability
+            // 2. Wire every `[[provides]]` port as a USVC v1 server capability (Wasm)
+            // or native port activation grant (native kmod)
             for (m.provides()) |*prov| {
                 if (g_count >= upi.max_grants) {
                     self.mutex.unlock();
@@ -1859,13 +2224,24 @@ pub const Kernel = struct {
     }
 
     pub fn formatInspect(self: *Kernel, target: []const u8, out: []u8) ![]const u8 {
+        if (std.mem.startsWith(u8, target, "kmod://")) {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const nm = self.findNativeModuleLocked(target) orelse return error.NotFound;
+            return formatManifestOnly(nm.source_path, &nm.manifest, out);
+        }
+
         if (target.len > 0 and target[0] == '/') {
-            const wasm_bytes = self.readModuleFromFs(target) catch return error.NotFound;
-            defer self.gpa.free(wasm_bytes);
-            const toml = wasm_mod.extractManifestToml(wasm_bytes) orelse {
+            const bytes = self.readModuleFromFs(target) catch return error.NotFound;
+            defer self.gpa.free(bytes);
+            const toml = if (std.mem.endsWith(u8, target, ".cmod"))
+                dyn_loader.extractNativeManifest(bytes)
+            else
+                wasm_mod.extractManifestToml(bytes);
+            const raw_toml = toml orelse {
                 return std.fmt.bufPrint(out, "module: {s}\n(no embedded cellaris.manifest section)\n", .{target}) catch out[0..0];
             };
-            const m = manifest_mod.parse(toml) catch |err| {
+            const m = manifest_mod.parse(raw_toml) catch |err| {
                 return std.fmt.bufPrint(out, "module: {s}\nmanifest parse error: {s}\n", .{ target, @errorName(err) }) catch out[0..0];
             };
             return formatManifestOnly(target, &m, out);
@@ -1873,8 +2249,13 @@ pub const Kernel = struct {
 
         self.mutex.lock();
         defer self.mutex.unlock();
-        const reg = self.findRegisteredLocked(target) orelse return error.NotFound;
-        return formatRegisteredSummaryLocked(self, reg, out);
+        if (self.findRegisteredLocked(target)) |reg| {
+            return formatRegisteredSummaryLocked(self, reg, out);
+        }
+        if (self.findNativeModuleLocked(target)) |nm| {
+            return formatManifestOnly(nm.source_path, &nm.manifest, out);
+        }
+        return error.NotFound;
     }
 
     fn formatManifestOnly(mod_path: []const u8, m: *const manifest_mod.Manifest, out: []u8) []const u8 {
@@ -1925,7 +2306,7 @@ pub const Kernel = struct {
                 pos += (std.fmt.bufPrint(out[pos..], "  Provides:\n", .{}) catch return out[0..pos]).len;
                 for (m.provides()) |*p| {
                     var rbuf: [16]u8 = undefined;
-                    const active = if (self.findProviderChannelLocked(reg.name, p.port())) |ch| ch.isActive() else false;
+                    const active = self.isProviderActiveLocked(reg.name, p.port());
                     pos += (std.fmt.bufPrint(out[pos..], "    - {s}://{s}/{s} (v{d}, rights={s}, {s})\n", .{
                         p.interface.name(),
                         reg.name,
@@ -1989,6 +2370,7 @@ pub const Kernel = struct {
             const is_def = idx < self.default_providers.len and self.default_providers[idx] == p;
             const state_str: []const u8 = switch (p.target) {
                 .wasm_channel => |ch| if (ch.isActive()) "active" else "stopped",
+                .native_port => |np| if (np.isActive()) "active" else "stopped",
                 else => "active",
             };
             const kind_str: []const u8 = switch (p.target) {
@@ -1998,6 +2380,7 @@ pub const Kernel = struct {
                 .builtin_upi => "kernel",
                 .builtin_uconi => "console",
                 .wasm_channel => "wasm-ipc",
+                .native_port => "native-kmod",
             };
             var rbuf: [16]u8 = undefined;
             pos += (std.fmt.bufPrint(out[pos..], "{s:<28} v{d:<3} {s:<4} {s:<9} {s:<7} {s}\n", .{
@@ -2069,8 +2452,23 @@ pub const Kernel = struct {
             }
         }
 
-        // Phase B: Advance running service by ONE goroutine quantum
+        // Phase B: Advance running service
         const rt = rec.runtime.?;
+        if (rt.is_native) {
+            var progressed = false;
+            if (rt.native_mod) |nm| {
+                if (nm.desc.step) |step_fn| {
+                    if (rt.native_instance) |inst| {
+                        progressed = step_fn(inst) != 0;
+                    }
+                }
+            }
+            self.mutex.lock();
+            rec.peak_mem_bytes = @max(rec.peak_mem_bytes, rt.quota.peak());
+            self.mutex.unlock();
+            return progressed;
+        }
+
         const sched = rt.sched.?;
         const step_res = sched.stepOnce();
 
@@ -2155,28 +2553,46 @@ pub const Kernel = struct {
     };
 
     fn initServiceRuntime(self: *Kernel, rec: *ServiceRecord) InitRuntimeResult {
-        const wasm_bytes = self.readModuleFromFs(rec.module_path) catch {
-            rec.logLine("[kernel] failed to read module from UFSI");
-            return .{ .failed = -1 };
-        };
-        defer self.gpa.free(wasm_bytes);
+        // Check whether this service is backed by a loaded native kernel module (`kmod://` or `.cmod`).
+        self.mutex.lock();
+        const native_mod_opt = self.findNativeModuleLocked(rec.module_path);
+        if (native_mod_opt) |nm| nm.refcount += 1;
+        self.mutex.unlock();
 
-        const rt = self.gpa.create(ServiceRuntime) catch return .{ .failed = -3 };
+        const rt = self.gpa.create(ServiceRuntime) catch {
+            if (native_mod_opt) |nm| {
+                self.mutex.lock();
+                if (nm.refcount > 0) nm.refcount -= 1;
+                self.mutex.unlock();
+            }
+            return .{ .failed = -3 };
+        };
         rt.* = .{
             .quota = quota_mod.QuotaAllocator.init(self.gpa, self.options.default_service_mem_limit),
+            .is_native = native_mod_opt != null,
+            .native_mod = native_mod_opt,
         };
 
         const svc_gpa = rt.quota.allocator();
 
-        // Strict load-time verification (rejects WASI / env / malformed modules).
-        rt.mod = wasm_mod.parseAndVerify(svc_gpa, wasm_bytes, .{}) catch |err| {
-            var buf: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "[kernel] rejected module: {s}", .{@errorName(err)}) catch "[kernel] rejected module";
-            rec.logLine(msg);
-            rt.deinit(self);
-            return .{ .failed = -2 };
-        };
-        rt.has_mod = true;
+        if (!rt.is_native) {
+            const wasm_bytes = self.readModuleFromFs(rec.module_path) catch {
+                rec.logLine("[kernel] failed to read module from UFSI");
+                rt.deinit(self);
+                return .{ .failed = -1 };
+            };
+            defer self.gpa.free(wasm_bytes);
+
+            // Strict load-time verification (rejects WASI / env / malformed modules).
+            rt.mod = wasm_mod.parseAndVerify(svc_gpa, wasm_bytes, .{}) catch |err| {
+                var buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "[kernel] rejected module: {s}", .{@errorName(err)}) catch "[kernel] rejected module";
+                rec.logLine(msg);
+                rt.deinit(self);
+                return .{ .failed = -2 };
+            };
+            rt.has_mod = true;
+        }
 
         rt.host_env = exec_host.Host.init(svc_gpa, .{
             .log_enabled = true,
@@ -2189,8 +2605,25 @@ pub const Kernel = struct {
             const tok_id = self.next_token_id.fetchAdd(1, .monotonic);
             const port_name = if (g.port.len > 0) g.port else manifest_mod.default_port_name;
 
-            // Provider server port (`USVC v1` for `[[provides]]`)
+            // Provider server port (`[[provides]]`)
             if (g.interface == .usvc) {
+                if (rt.is_native) {
+                    // Collect native port to activate once native `create()` succeeds
+                    self.mutex.lock();
+                    const np_opt = self.findNativePortLocked(rec.name, port_name);
+                    self.mutex.unlock();
+                    const np = np_opt orelse {
+                        rec.logLine("[kernel] missing native provider port");
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    rt.provided_native_ports.append(self.gpa, np) catch {
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    continue;
+                }
+
                 self.mutex.lock();
                 const ch = self.findProviderChannelLocked(rec.name, port_name);
                 self.mutex.unlock();
@@ -2385,7 +2818,48 @@ pub const Kernel = struct {
                         return .{ .failed = -3 };
                     };
                 },
+                .native_port => |np| {
+                    const ncs = np.openConsumerSession(self.gpa, p) catch {
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    rt.native_consumer_sessions.append(self.gpa, ncs) catch {
+                        ncs.deinit();
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    _ = rt.host_env.grantCapability(.{
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
+                        .target = .{ .async_local = ncs.asyncEndpoint() },
+                    }) catch {
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                },
             }
+        }
+
+        // Native kernel module startup path
+        if (rt.is_native) {
+            const nm = rt.native_mod.?;
+            rt.native_bridge.init(
+                &rt.quota,
+                &rt.host_env,
+                self.clock(),
+                .{ .ctx = rec, .writeFn = ServiceRecord.appendLog },
+            );
+            const inst = nm.desc.create(&rt.native_bridge.api) orelse {
+                rec.logLine("[kernel] native module create() returned NULL");
+                rt.deinit(self);
+                return .{ .failed = -4 };
+            };
+            rt.native_instance = inst;
+            for (rt.provided_native_ports.items) |np| {
+                np.activate(nm.desc, inst);
+            }
+            return .{ .ok = rt };
         }
 
         rt.inst = wasm_vm.Instance.init(svc_gpa, &rt.mod, &rt.host_env, .{

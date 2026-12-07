@@ -847,3 +847,207 @@ test "cellsh.wasm: svc register, inspect, volume create, bind, config, providers
     try std.testing.expect(std.mem.indexOf(u8, out, "Hello via Cellaris manifest IPC!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "write denied as expected (PermissionDenied)") != null);
 }
+
+test "native static kmod: kmod://ramfs and pure C99 kmod://c-memfs serve Wasm consumer with zero leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
+    defer kern.deinit();
+
+    const fs_rdr_bytes = try readFile(gpa, io, build_options.fs_reader_wasm_path);
+    defer gpa.free(fs_rdr_bytes);
+    try kern.installModule("/fs-reader.wasm", fs_rdr_bytes);
+    try kern.installModule("/native-hello.txt", "Served through native C99 kmod://c-memfs!");
+
+    // 1. Inspect static native modules table
+    var txt_buf: [2048]u8 = undefined;
+    const mods_txt = try kern.formatModules(&txt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, mods_txt, "ramfs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mods_txt, "kvconfig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mods_txt, "c-memfs") != null);
+
+    // 2. Register & start a separate `kmod://ramfs` instance (proves multi-instance native FS)
+    _ = try kern.registerService(.{ .name = "extra-fs", .module_path = "kmod://ramfs" }, &txt_buf);
+    const extra_sid = try kern.startRegisteredService("extra-fs");
+    _ = kern.step();
+
+    // 3. Register & start static C99 module `kmod://c-memfs` (auto-binds `default` -> `ufsi://default`)
+    _ = try kern.registerService(.{ .name = "my-c-fs", .module_path = "kmod://c-memfs" }, &txt_buf);
+    const c_sid = try kern.startRegisteredService("my-c-fs");
+    _ = kern.step();
+
+    // 4. Register `fs-reader.wasm`, bind to `ufsi://my-c-fs/output`, and read `/native-hello.txt`
+    _ = try kern.registerService(.{ .name = "c-reader", .module_path = "/fs-reader.wasm" }, &txt_buf);
+    _ = try kern.bindPort(.{
+        .service_name = "c-reader",
+        .port_name = "default",
+        .target_uri = "ufsi://my-c-fs/output",
+    }, &txt_buf);
+    try kern.seedConfig("c-reader.path", "/native-hello.txt");
+
+    const rdr_sid = try kern.startRegisteredService("c-reader");
+    const rdr_res = try kern.waitService(rdr_sid);
+    try std.testing.expectEqual(upi.ServiceState.exited, rdr_res.state);
+    try std.testing.expectEqual(@as(i32, 0), rdr_res.exit_code);
+
+    const rdr_logs = try kern.copyLogs(gpa, rdr_sid);
+    defer gpa.free(rdr_logs);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "Served through native C99 kmod://c-memfs!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "write denied as expected (PermissionDenied)") != null);
+
+    // Static built-in module cannot be unloaded
+    try std.testing.expectError(error.PermissionDenied, kern.unloadDynamicModule("c-memfs"));
+
+    try kern.stopService(c_sid);
+    _ = try kern.waitService(c_sid);
+    try kern.stopService(extra_sid);
+    _ = try kern.waitService(extra_sid);
+}
+
+test "native dynamic .cmod (host DynLib): inspect, load, run, busy-unload guard, and clean unload" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try kernel_mod.Kernel.init(gpa, io, .{ .allow_dynamic_native_modules = true });
+    defer kern.deinit();
+
+    const cmod_bytes = try readFile(gpa, io, build_options.c_memfs_host_cmod_path);
+    defer gpa.free(cmod_bytes);
+    const fs_rdr_bytes = try readFile(gpa, io, build_options.fs_reader_wasm_path);
+    defer gpa.free(fs_rdr_bytes);
+
+    try kern.installModule("/c-memfs.cmod", cmod_bytes);
+    try kern.installModule("/fs-reader.wasm", fs_rdr_bytes);
+    try kern.installModule("/dyn-hello.txt", "Hello from dynamically loaded .cmod!");
+
+    // 1. Inspect `.cmod` manifest BEFORE loading code
+    var txt_buf: [2048]u8 = undefined;
+    const insp = try kern.formatInspect("/c-memfs.cmod", &txt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, insp, "Manifest: c-memfs (/c-memfs.cmod)") != null);
+
+    // 2. Dynamically load `/c-memfs.cmod` under alias `dyn-c-fs`
+    const load_out = try kern.loadDynamicModule("/c-memfs.cmod", "dyn-c-fs", &txt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, load_out, "loaded native module 'dyn-c-fs'") != null);
+
+    // 3. Register & start service backed by `/c-memfs.cmod`
+    _ = try kern.registerService(.{ .name = "dyn-srv", .module_path = "/c-memfs.cmod" }, &txt_buf);
+    const dyn_sid = try kern.startRegisteredService("dyn-srv");
+    _ = kern.step();
+
+    // Unloading while an active service uses it MUST fail with `ModuleBusy`
+    try std.testing.expectError(error.ModuleBusy, kern.unloadDynamicModule("dyn-c-fs"));
+
+    // 4. Wasm consumer reads through the dynamically loaded native C99 `.cmod`
+    _ = try kern.registerService(.{ .name = "dyn-rdr", .module_path = "/fs-reader.wasm" }, &txt_buf);
+    _ = try kern.bindPort(.{
+        .service_name = "dyn-rdr",
+        .port_name = "default",
+        .target_uri = "ufsi://dyn-srv/output",
+    }, &txt_buf);
+    try kern.seedConfig("dyn-rdr.path", "/dyn-hello.txt");
+
+    const rdr_sid = try kern.startRegisteredService("dyn-rdr");
+    const rdr_res = try kern.waitService(rdr_sid);
+    try std.testing.expectEqual(@as(i32, 0), rdr_res.exit_code);
+    const rdr_logs = try kern.copyLogs(gpa, rdr_sid);
+    defer gpa.free(rdr_logs);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "Hello from dynamically loaded .cmod!") != null);
+
+    // 5. Stop service -> refcount drops to 0 -> unload succeeds cleanly
+    try kern.stopService(dyn_sid);
+    _ = try kern.waitService(dyn_sid);
+    try kern.unloadDynamicModule("dyn-c-fs");
+}
+
+test "aarch64 ELF64 PIC loader validator: verifies c-memfs-aarch64.cmod and rejects malformed ELFs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const elf_loader = cellaris.dyn_loader.elf_loader;
+
+    const aarch64_bytes = try readFile(gpa, io, build_options.c_memfs_aarch64_cmod_path);
+    defer gpa.free(aarch64_bytes);
+
+    const info = try elf_loader.validateElf64Aarch64(aarch64_bytes);
+    try std.testing.expect(info.load_segments >= 1);
+    try std.testing.expect(info.max_vaddr > info.min_vaddr);
+    const toml = info.manifest_toml orelse return error.TestUnexpectedResult;
+    const m = try cellaris.manifest.parse(toml);
+    try std.testing.expectEqualStrings("c-memfs", m.id());
+    try std.testing.expectEqual(@as(usize, 1), m.provides().len);
+    try std.testing.expectEqualStrings("output", m.provides()[0].port());
+
+    // Reject bad magic
+    try std.testing.expectError(error.BadMagic, elf_loader.validateElf64Aarch64("NOT_AN_ELF_BINARY_AT_ALL_00000000000000000000000000000000000000000"));
+
+    // Reject wrong architecture (mutate e_machine from EM_AARCH64 to EM_X86_64)
+    const bad_arch = try gpa.dupe(u8, aarch64_bytes);
+    defer gpa.free(bad_arch);
+    std.mem.writeInt(u16, bad_arch[18..20], @intFromEnum(std.elf.EM.X86_64), .little);
+    try std.testing.expectError(error.UnsupportedArch, elf_loader.validateElf64Aarch64(bad_arch));
+}
+
+test "cellsh.wasm: svc modules, svc load, svc register kmod://ramfs, and svc unload end-to-end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script =
+        \\write /sh-cmod.txt Native C99 cmod via cellsh!
+        \\svc modules
+        \\svc inspect kmod://ramfs
+        \\svc inspect /c-memfs.cmod
+        \\svc load /c-memfs.cmod --as sh-cmem
+        \\svc modules
+        \\svc register /c-memfs.cmod --name sh-cfs
+        \\svc start sh-cfs
+        \\svc providers
+        \\svc register fs-reader.wasm --name sh-rdr
+        \\svc bind sh-rdr default ufsi://sh-cfs/output
+        \\svc config sh-rdr set path /sh-cmod.txt
+        \\svc start sh-rdr
+        \\svc stop sh-cfs
+        \\svc unload sh-cmem
+        \\exit
+        \\
+    ;
+
+    const con = try cellaris.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
+    defer con.deinit();
+
+    const kern = try kernel_mod.Kernel.init(gpa, io, .{ .console = con });
+    defer kern.deinit();
+
+    const mods = [_]struct { path: []const u8, bin: []const u8 }{
+        .{ .path = "/cellsh.wasm", .bin = build_options.cellsh_wasm_path },
+        .{ .path = "/fs-reader.wasm", .bin = build_options.fs_reader_wasm_path },
+        .{ .path = "/c-memfs.cmod", .bin = build_options.c_memfs_host_cmod_path },
+    };
+    for (mods) |m| {
+        const bytes = try readFile(gpa, io, m.bin);
+        defer gpa.free(bytes);
+        try kern.installModule(m.path, bytes);
+    }
+
+    const cellsh_sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .never,
+        .fuel = 0,
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
+        .grants = &.{
+            .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
+            .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = auth.Rights.all, .scope = "*" },
+        },
+    });
+    const wres = try kern.waitService(cellsh_sid);
+    try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
+
+    const out = try con.capturedOutput(gpa);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "loaded native module 'sh-cmem'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "native-kmod") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Native C99 cmod via cellsh!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "unloaded module 'sh-cmem'") != null);
+}

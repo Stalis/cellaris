@@ -27,6 +27,8 @@ pub const scheduler = @import("exec/scheduler.zig");
 pub const wasm = @import("exec/wasm/wasm.zig");
 pub const quota = @import("kernel/quota.zig");
 pub const initrd = @import("kernel/initrd.zig");
+pub const kmod_abi = @import("kernel/kmod_abi.zig");
+pub const dyn_loader = @import("kernel/dyn_loader.zig");
 pub const kernel = @import("kernel/kernel.zig");
 pub const kernel_heap = @import("arch/aarch64/heap.zig");
 

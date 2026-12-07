@@ -33,6 +33,7 @@ pub const AbiStatus = enum(i32) {
     no_operations = -10,
     log_disabled = -11,
     internal_error = -12,
+    pending = -13,
 };
 
 pub const OutcomeKind = enum(u32) {
@@ -399,6 +400,66 @@ pub const Host = struct {
 
         std.mem.writeInt(u64, out_id[0..8], op_id, .little);
         return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// Direct host-memory submission used by native kernel modules (`cellaris_kmod_v1`).
+    pub fn submitDirect(self: *Host, cap_id: i32, opcode: u16, req_slice: []const u8, out_op_id: *u64) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const op_res = if (comptime pal.is_hosted) switch (cap.target) {
+            .connection => |conn| conn.submit(cap.interface, cap.interface_version, opcode, req_slice),
+            .local => |loc| loc.submit(opcode, req_slice),
+            .async_local => |ae| ae.submitFn(ae.ctx, opcode, req_slice),
+        } else switch (cap.target) {
+            .local => |loc| loc.submit(opcode, req_slice),
+            .async_local => |ae| ae.submitFn(ae.ctx, opcode, req_slice),
+        };
+        const op_id = op_res catch |err| return @intFromEnum(switch (err) {
+            error.Disconnected => AbiStatus.disconnected,
+            error.TooManyOutstanding => AbiStatus.too_many_outstanding,
+            error.PayloadTooLarge => AbiStatus.payload_too_large,
+        });
+        out_op_id.* = op_id;
+        return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// Direct host-memory non-blocking wait used by native kernel modules (`cellaris_kmod_v1`).
+    /// Returns `0` when ready (writing `out_kind`/`out_val`), `AbiStatus.pending (-13)` if still pending,
+    /// or negative `AbiStatus` on error.
+    pub fn tryWaitDirect(
+        self: *Host,
+        cap_id: i32,
+        op_id: wire.OperationId,
+        out_buf: []u8,
+        out_kind: *u32,
+        out_val: *u32,
+    ) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        var meta: [12]u8 = undefined;
+        const nb: NonBlockingStatus = if (comptime pal.is_hosted) switch (cap.target) {
+            .connection => |conn| blk: {
+                const outcome = conn.wait(op_id, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| break :blk switch (err) {
+                    error.Timeout => .pending,
+                    error.Canceled => .{ .done = @intFromEnum(AbiStatus.canceled) },
+                    error.UnknownOperation => .{ .done = @intFromEnum(AbiStatus.unknown_operation) },
+                };
+                break :blk .{ .done = writeOutcome(conn.gpa, outcome, out_buf, &meta) };
+            },
+            .async_local => |ae| tryWaitAsyncLocal(ae, op_id, out_buf, &meta),
+            .local => |loc| tryWaitLocal(loc, op_id, out_buf, &meta),
+        } else switch (cap.target) {
+            .async_local => |ae| tryWaitAsyncLocal(ae, op_id, out_buf, &meta),
+            .local => |loc| tryWaitLocal(loc, op_id, out_buf, &meta),
+        };
+        switch (nb) {
+            .pending => return @intFromEnum(AbiStatus.pending),
+            .done => |rc| {
+                if (rc == 0) {
+                    out_kind.* = std.mem.readInt(u32, meta[0..4], .little);
+                    out_val.* = std.mem.readInt(u32, meta[4..8], .little);
+                }
+                return rc;
+            },
+        }
     }
 
     /// `cellaris.poll(cap_id: i32, op_id: i64) -> i32`

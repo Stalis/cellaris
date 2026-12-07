@@ -32,6 +32,7 @@ const upi_app_wasm = @embedFile("upi-app.wasm");
 const rogue_app_wasm = @embedFile("rogue-app.wasm");
 const file_server_wasm = @embedFile("file-server.wasm");
 const fs_reader_wasm = @embedFile("fs-reader.wasm");
+const c_memfs_cmod = @embedFile("c-memfs.cmod");
 
 pub const panic = std.debug.FullPanic(kernelPanic);
 
@@ -104,6 +105,7 @@ fn bootAndRun(gpa: std.mem.Allocator, _: *heap_mod.KernelHeap) !void {
         .{ .path = "/rogue-app.wasm", .bytes = rogue_app_wasm },
         .{ .path = "/file-server.wasm", .bytes = file_server_wasm },
         .{ .path = "/fs-reader.wasm", .bytes = fs_reader_wasm },
+        .{ .path = "/c-memfs.cmod", .bytes = c_memfs_cmod },
     };
     for (boot_modules) |m| {
         try kern.installModule(m.path, m.bytes);

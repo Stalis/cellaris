@@ -86,6 +86,9 @@ pub const Opcode = enum(u16) {
     create_volume = 13,
     set_default = 14,
     start_unit = 15,
+    load_module = 16,
+    unload_module = 17,
+    list_modules = 18,
 };
 
 pub const CapGrant = struct {
@@ -205,6 +208,9 @@ pub const Request = union(Opcode) {
     create_volume: struct { name: []const u8 },
     set_default: struct { interface: wire.InterfaceId, target_uri: []const u8 },
     start_unit: struct { name: []const u8 },
+    load_module: struct { path: []const u8, alias: []const u8 = "" },
+    unload_module: struct { name: []const u8 },
+    list_modules: void,
 };
 
 pub const DecodedRequest = union(Opcode) {
@@ -223,6 +229,9 @@ pub const DecodedRequest = union(Opcode) {
     create_volume: struct { name: []const u8 },
     set_default: struct { interface: wire.InterfaceId, target_uri: []const u8 },
     start_unit: struct { name: []const u8 },
+    load_module: struct { path: []const u8, alias: []const u8 },
+    unload_module: struct { name: []const u8 },
+    list_modules: void,
 };
 
 pub const Result = union(Opcode) {
@@ -241,6 +250,9 @@ pub const Result = union(Opcode) {
     create_volume: void,
     set_default: void,
     start_unit: ServiceId,
+    load_module: []const u8,
+    unload_module: void,
+    list_modules: []const u8,
 };
 
 pub const DecodeError = error{
@@ -334,6 +346,17 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u16, @intCast(r.name.len));
             try e.bytes(r.name);
         },
+        .load_module => |r| {
+            try e.int(u16, @intCast(r.path.len));
+            try e.bytes(r.path);
+            try e.int(u16, @intCast(r.alias.len));
+            try e.bytes(r.alias);
+        },
+        .unload_module => |r| {
+            try e.int(u16, @intCast(r.name.len));
+            try e.bytes(r.name);
+        },
+        .list_modules => {},
     }
     return e.written();
 }
@@ -491,6 +514,22 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!DecodedReques
             if (!auth.validSubject(name)) return error.InvalidArgument;
             break :blk .{ .start_unit = .{ .name = name } };
         },
+        .load_module => blk: {
+            const plen = try d.int(u16);
+            const path = try d.take(plen);
+            if (path.len == 0 or path.len > max_module_len) return error.InvalidArgument;
+            const alen = try d.int(u16);
+            const alias = try d.take(alen);
+            if (alias.len > 0 and !auth.validSubject(alias)) return error.InvalidArgument;
+            break :blk .{ .load_module = .{ .path = path, .alias = alias } };
+        },
+        .unload_module => blk: {
+            const nlen = try d.int(u16);
+            const name = try d.take(nlen);
+            if (!auth.validSubject(name)) return error.InvalidArgument;
+            break :blk .{ .unload_module = .{ .name = name } };
+        },
+        .list_modules => .list_modules,
     };
     try d.finish();
     return req;
@@ -583,6 +622,15 @@ pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
         .create_volume => {},
         .set_default => {},
         .start_unit => |id| try e.int(u64, id),
+        .load_module => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
+        .unload_module => {},
+        .list_modules => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
     }
     return e.written();
 }
@@ -646,6 +694,17 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
         .create_volume => .create_volume,
         .set_default => .set_default,
         .start_unit => .{ .start_unit = try d.int(u64) },
+        .load_module => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .load_module = try d.take(n) };
+        },
+        .unload_module => .unload_module,
+        .list_modules => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .list_modules = try d.take(n) };
+        },
     };
     try d.finish();
     return res;

@@ -4,12 +4,37 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Core library module
+    // Core library module (links static C99 native module `c_memfs.c` and host libc for DynLib)
     const cellaris_mod = b.addModule("cellaris", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    cellaris_mod.addIncludePath(b.path("include"));
+    cellaris_mod.addCSourceFile(.{
+        .file = b.path("src/modules/c_memfs/c_memfs.c"),
+        .flags = &.{ "-std=c99", "-DCELLARIS_KMOD_STATIC_ONLY", "-fno-stack-protector", "-Wall", "-Wextra" },
+    });
+
+    // Dynamic native C99 `.cmod` for host (`dlopen` / `std.DynLib`)
+    const c_memfs_host_mod = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = false,
+    });
+    c_memfs_host_mod.addIncludePath(b.path("include"));
+    c_memfs_host_mod.addCSourceFile(.{
+        .file = b.path("src/modules/c_memfs/c_memfs.c"),
+        .flags = &.{ "-std=c99", "-fPIC", "-fno-stack-protector", "-Wall", "-Wextra" },
+    });
+    const c_memfs_host_lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "c-memfs",
+        .root_module = c_memfs_host_mod,
+    });
+    b.getInstallStep().dependOn(&b.addInstallBinFile(c_memfs_host_lib.getEmittedBin(), "c-memfs.cmod").step);
 
     // RAMFS daemon binary
     const server_exe = b.addExecutable(.{
@@ -292,6 +317,37 @@ pub fn build(b: *std.Build) void {
         .target = aarch64_target,
         .optimize = .ReleaseSafe,
     });
+    kernel_core_mod.addIncludePath(b.path("include"));
+    kernel_core_mod.addCSourceFile(.{
+        .file = b.path("src/modules/c_memfs/c_memfs.c"),
+        .flags = &.{ "-std=c99", "-ffreestanding", "-DCELLARIS_KMOD_STATIC_ONLY", "-fno-stack-protector", "-Wall", "-Wextra" },
+    });
+
+    // Dynamic native C99 `.cmod` for bare-metal `aarch64` (PIC ELF64 `ET_DYN`, zero libc)
+    // Uses `aarch64-linux-none` target solely to emit standard ELF64 `ET_DYN` PIC output
+    // with `-ffreestanding` and zero libc/OS imports.
+    const aarch64_cmod_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .none,
+    });
+    const c_memfs_aarch64_mod = b.createModule(.{
+        .target = aarch64_cmod_target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = false,
+    });
+    c_memfs_aarch64_mod.addIncludePath(b.path("include"));
+    c_memfs_aarch64_mod.addCSourceFile(.{
+        .file = b.path("src/modules/c_memfs/c_memfs.c"),
+        .flags = &.{ "-std=c99", "-ffreestanding", "-fPIC", "-fno-stack-protector", "-Wall", "-Wextra" },
+    });
+    const c_memfs_aarch64_lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "c-memfs-aarch64",
+        .root_module = c_memfs_aarch64_mod,
+    });
+    b.getInstallStep().dependOn(&b.addInstallBinFile(c_memfs_aarch64_lib.getEmittedBin(), "c-memfs-aarch64.cmod").step);
 
     const kernel_root_mod = b.createModule(.{
         .root_source_file = b.path("src/arch/aarch64/main.zig"),
@@ -310,6 +366,7 @@ pub fn build(b: *std.Build) void {
     kernel_root_mod.addAnonymousImport("rogue-app.wasm", .{ .root_source_file = rogue_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("file-server.wasm", .{ .root_source_file = file_server_wasm });
     kernel_root_mod.addAnonymousImport("fs-reader.wasm", .{ .root_source_file = fs_reader_wasm });
+    kernel_root_mod.addAnonymousImport("c-memfs.cmod", .{ .root_source_file = c_memfs_aarch64_lib.getEmittedBin() });
 
     const kernel_elf = b.addExecutable(.{
         .name = "cellaris-kernel.elf",
@@ -359,6 +416,8 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
     test_options.addOptionPath("file_server_wasm_path", file_server_wasm);
     test_options.addOptionPath("fs_reader_wasm_path", fs_reader_wasm);
+    test_options.addOptionPath("c_memfs_host_cmod_path", c_memfs_host_lib.getEmittedBin());
+    test_options.addOptionPath("c_memfs_aarch64_cmod_path", c_memfs_aarch64_lib.getEmittedBin());
 
     const test_options_mod = test_options.createModule();
 

@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .disk = "zig-out/bin/http-server.wasm", .ufsi = "/http-server.wasm" },
         .{ .disk = "zig-out/bin/file-server.wasm", .ufsi = "/file-server.wasm" },
         .{ .disk = "zig-out/bin/fs-reader.wasm", .ufsi = "/fs-reader.wasm" },
+        .{ .disk = "zig-out/bin/c-memfs.cmod", .ufsi = "/c-memfs.cmod" },
         .{ .disk = "guests/ts/build/ts-http-server.wasm", .ufsi = "/ts-http-server.wasm" },
     };
 

@@ -785,6 +785,42 @@ pub const UpiClient = struct {
         const res = upi.decodeResult(.start_unit, w.payload) catch return error.ProtocolError;
         return res.start_unit;
     }
+
+    pub fn loadModule(self: UpiClient, path: []const u8, alias: []const u8, out_buf: []u8) GuestError![]const u8 {
+        var req_buf: [512]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .load_module = .{ .path = path, .alias = alias } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.load_module), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.load_module, w.payload) catch return error.ProtocolError;
+        const n = @min(res.load_module.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.load_module[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn unloadModule(self: UpiClient, name: []const u8) GuestError!void {
+        var req_buf: [128]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .unload_module = .{ .name = name } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.unload_module), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn listModules(self: UpiClient, out_buf: []u8) GuestError![]const u8 {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.list_modules), &.{});
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.list_modules, w.payload) catch return error.ProtocolError;
+        const n = @min(res.list_modules.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.list_modules[0..n]);
+        return out_buf[0..n];
+    }
 };
 
 /// Freestanding UConI v1 client (Unified Console Interface).
