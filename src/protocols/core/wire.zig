@@ -49,7 +49,37 @@ pub const InterfaceId = enum(u16) {
     upi = 6,
     /// Unified Console Interface (terminal I/O capability).
     uconi = 7,
+    /// Unified Service Provider Interface (user-space Wasm provider server port).
+    usvc = 8,
     _,
+
+    pub fn name(id: InterfaceId) []const u8 {
+        return switch (id) {
+            .auth => "auth",
+            .ufsi => "ufsi",
+            .uti => "uti",
+            .umi => "umi",
+            .uni => "uni",
+            .uci => "uci",
+            .upi => "upi",
+            .uconi => "uconi",
+            .usvc => "usvc",
+            _ => "unknown",
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?InterfaceId {
+        if (std.mem.eql(u8, s, "ufsi")) return .ufsi;
+        if (std.mem.eql(u8, s, "uti")) return .uti;
+        if (std.mem.eql(u8, s, "umi")) return .umi;
+        if (std.mem.eql(u8, s, "uni")) return .uni;
+        if (std.mem.eql(u8, s, "uci")) return .uci;
+        if (std.mem.eql(u8, s, "upi")) return .upi;
+        if (std.mem.eql(u8, s, "uconi")) return .uconi;
+        if (std.mem.eql(u8, s, "usvc")) return .usvc;
+        if (std.mem.eql(u8, s, "auth")) return .auth;
+        return null;
+    }
 };
 
 pub const Category = enum(u8) {

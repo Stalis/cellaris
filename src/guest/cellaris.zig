@@ -13,10 +13,13 @@ pub const uni = protocols.uni;
 pub const uci = protocols.uci;
 pub const upi = protocols.upi;
 pub const uconi = protocols.uconi;
+pub const usvc = protocols.usvc;
+pub const manifest = protocols.manifest;
 
 pub const abi = struct {
     pub extern "cellaris" fn cap_count() callconv(.c) i32;
     pub extern "cellaris" fn cap_info(cap_id: i32, out_ptr: [*]u8) callconv(.c) i32;
+    pub extern "cellaris" fn cap_port(cap_id: i32, out_ptr: [*]u8, out_cap: i32) callconv(.c) i32;
     pub extern "cellaris" fn submit(cap_id: i32, opcode: i32, req_ptr: [*]const u8, req_len: i32, out_op_id_ptr: [*]u8) callconv(.c) i32;
     pub extern "cellaris" fn poll(cap_id: i32, op_id: i64) callconv(.c) i32;
     pub extern "cellaris" fn wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: [*]u8, out_buf_cap: i32, out_meta_ptr: [*]u8) callconv(.c) i32;
@@ -55,7 +58,33 @@ pub fn getCapInfo(cap_id: i32) ?CapInfo {
     };
 }
 
+pub fn getCapPort(cap_id: i32, buf: []u8) ?[]const u8 {
+    const n = abi.cap_port(cap_id, buf.ptr, @intCast(buf.len));
+    if (n < 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+pub fn findCapabilityByPort(interface: wire.InterfaceId, version: u16, port: []const u8) ?i32 {
+    const count = abi.cap_count();
+    var pbuf: [64]u8 = undefined;
+    var id: i32 = 1;
+    while (id <= count) : (id += 1) {
+        if (getCapInfo(id)) |info| {
+            if (info.interface == interface and info.version == version) {
+                if (getCapPort(id, &pbuf)) |p| {
+                    if (std.mem.eql(u8, p, port)) return id;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 pub fn findCapability(interface: wire.InterfaceId, version: u16) ?i32 {
+    // Prefer the capability bound to `"default"`, falling back to the first matching interface.
+    if (findCapabilityByPort(interface, version, manifest.default_port_name)) |cap| {
+        return cap;
+    }
     const count = abi.cap_count();
     var id: i32 = 1;
     while (id <= count) : (id += 1) {
@@ -128,6 +157,11 @@ pub const UfsiClient = struct {
 
     pub fn discover() ?UfsiClient {
         const cap = findCapability(ufsi.interface_id, ufsi.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn discoverPort(port: []const u8) ?UfsiClient {
+        const cap = findCapabilityByPort(ufsi.interface_id, ufsi.version, port) orelse return null;
         return .{ .cap_id = cap };
     }
 
@@ -234,6 +268,11 @@ pub const UciClient = struct {
 
     pub fn discover() ?UciClient {
         const cap = findCapability(uci.interface_id, uci.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn discoverPort(port: []const u8) ?UciClient {
+        const cap = findCapabilityByPort(uci.interface_id, uci.version, port) orelse return null;
         return .{ .cap_id = cap };
     }
 
@@ -482,6 +521,11 @@ pub const UniClient = struct {
         return .{ .cap_id = cap };
     }
 
+    pub fn discoverPort(port: []const u8) ?UniClient {
+        const cap = findCapabilityByPort(uni.interface_id, uni.version, port) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
     pub fn listen(self: UniClient, host: []const u8, port: u16) GuestError!ListenResult {
         var req_buf: [uni.max_addr_len + 8]u8 = undefined;
         const payload = uni.encodeRequest(.{ .listen = .{ .host = host, .port = port } }, &req_buf) catch return error.ProtocolError;
@@ -645,6 +689,102 @@ pub const UpiClient = struct {
         @memcpy(out_buf[0..n], res.logs.data[0..n]);
         return .{ .total_len = res.logs.total_len, .data = out_buf[0..n] };
     }
+
+    pub fn register(self: UpiClient, req: upi.RegisterRequest, out_buf: []u8) GuestError![]const u8 {
+        var req_buf: [512]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .register = req }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.register), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.register, w.payload) catch return error.ProtocolError;
+        const n = @min(res.register.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.register[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn inspect(self: UpiClient, target: []const u8, out_buf: []u8) GuestError![]const u8 {
+        var req_buf: [300]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .inspect = .{ .target = target } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.inspect), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.inspect, w.payload) catch return error.ProtocolError;
+        const n = @min(res.inspect.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.inspect[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn bind(self: UpiClient, req: upi.BindRequest, out_buf: []u8) GuestError![]const u8 {
+        var req_buf: [512]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .bind = req }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.bind), payload);
+        var resp_buf: [1024 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.bind, w.payload) catch return error.ProtocolError;
+        const n = @min(res.bind.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.bind[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn unbind(self: UpiClient, service_name: []const u8, port_name: []const u8) GuestError!void {
+        var req_buf: [256]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .unbind = .{ .service_name = service_name, .port_name = port_name } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.unbind), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn providers(self: UpiClient, out_buf: []u8) GuestError![]const u8 {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.providers), &.{});
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.providers, w.payload) catch return error.ProtocolError;
+        const n = @min(res.providers.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.providers[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn createVolume(self: UpiClient, name: []const u8) GuestError!void {
+        var req_buf: [128]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .create_volume = .{ .name = name } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.create_volume), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn setDefault(self: UpiClient, iface: wire.InterfaceId, target_uri: []const u8) GuestError!void {
+        var req_buf: [256]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .set_default = .{ .interface = iface, .target_uri = target_uri } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.set_default), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn startUnit(self: UpiClient, name: []const u8) GuestError!upi.ServiceId {
+        var req_buf: [128]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .start_unit = .{ .name = name } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.start_unit), payload);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.start_unit, w.payload) catch return error.ProtocolError;
+        return res.start_unit;
+    }
 };
 
 /// Freestanding UConI v1 client (Unified Console Interface).
@@ -653,6 +793,11 @@ pub const UConIClient = struct {
 
     pub fn discover() ?UConIClient {
         const cap = findCapability(uconi.interface_id, uconi.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn discoverPort(port: []const u8) ?UConIClient {
+        const cap = findCapabilityByPort(uconi.interface_id, uconi.version, port) orelse return null;
         return .{ .cap_id = cap };
     }
 
@@ -692,5 +837,51 @@ pub const UConIClient = struct {
         const n = @min(res.read_line.line.len, out_buf.len);
         @memcpy(out_buf[0..n], res.read_line.line[0..n]);
         return out_buf[0..n];
+    }
+};
+
+/// Freestanding USVC v1 server client (handles requests arriving on a `[[provides]]` port).
+pub const UsvcServer = struct {
+    cap_id: i32,
+
+    pub fn discoverPort(port: []const u8) ?UsvcServer {
+        const cap = findCapabilityByPort(usvc.interface_id, usvc.version, port) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    pub fn discover() ?UsvcServer {
+        const cap = findCapability(usvc.interface_id, usvc.version) orelse return null;
+        return .{ .cap_id = cap };
+    }
+
+    /// Waits asynchronously for the next incoming request on this provided port.
+    /// Slices inside the returned `IncomingRequest` borrow from `out_buf`.
+    pub fn recv(self: UsvcServer, out_buf: []u8) GuestError!usvc.IncomingRequest {
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(usvc.Opcode.recv), &.{});
+        const w = try waitRaw(self.cap_id, op_id, -1, out_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = usvc.decodeResult(.recv, w.payload) catch return error.ProtocolError;
+        return res.recv;
+    }
+
+    pub fn replyOk(self: UsvcServer, req_id: u64, payload: []const u8) GuestError!void {
+        var req_buf: [8 + 4 + 4096]u8 = undefined;
+        const enc = usvc.encodeRequest(.{ .reply_ok = .{ .req_id = req_id, .payload = payload } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(usvc.Opcode.reply_ok), enc);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+    }
+
+    pub fn replyErr(self: UsvcServer, req_id: u64, code: wire.ErrorCode) GuestError!void {
+        var req_buf: [16]u8 = undefined;
+        const enc = usvc.encodeRequest(.{ .reply_err = .{ .req_id = req_id, .code = code } }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(usvc.Opcode.reply_err), enc);
+        var resp_buf: [16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
     }
 };

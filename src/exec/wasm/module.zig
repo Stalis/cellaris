@@ -11,6 +11,7 @@
 //!    precomputing control-flow jump targets for O(log N) branching at runtime.
 const std = @import("std");
 const host = @import("../host.zig");
+const manifest_mod = @import("../../protocols/core/manifest.zig");
 
 pub const wasm_magic = "\x00asm";
 pub const wasm_version: u32 = 1;
@@ -193,6 +194,7 @@ pub fn expectedHostSig(f: host.HostFn) ExpectedSig {
     return switch (f) {
         .cap_count => .{ .params = &.{}, .results = &.{.i32} },
         .cap_info => .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+        .cap_port => .{ .params = &.{ .i32, .i32, .i32 }, .results = &.{.i32} },
         .submit => .{ .params = &.{ .i32, .i32, .i32, .i32, .i32 }, .results = &.{.i32} },
         .poll => .{ .params = &.{ .i32, .i64 }, .results = &.{.i32} },
         .wait => .{ .params = &.{ .i32, .i64, .i64, .i32, .i32, .i32 }, .results = &.{.i32} },
@@ -215,6 +217,8 @@ pub const Module = struct {
     elements: []ElemSegment = &.{},
     functions: []FuncBody = &.{},
     data_segments: []DataSegment = &.{},
+    /// Optional embedded UTF-8 TOML manifest from Wasm custom section `"cellaris.manifest"`.
+    manifest_toml: ?[]const u8 = null,
     /// Backing copy of the raw wasm binary so slices inside Module stay valid.
     raw_bytes: []u8 = &.{},
 
@@ -283,7 +287,11 @@ pub fn parseAndVerify(gpa: std.mem.Allocator, bytes: []const u8, policy: VerifyP
         var sr = Reader{ .bytes = sec_bytes };
 
         if (sec_id == 0) {
-            // Custom section — safely ignored.
+            // Custom section — extract `"cellaris.manifest"` if present; ignore others.
+            const sec_name = sr.readName() catch continue;
+            if (std.mem.eql(u8, sec_name, manifest_mod.custom_section_name)) {
+                mod.manifest_toml = sr.bytes[sr.pos..];
+            }
             continue;
         }
 
@@ -956,3 +964,68 @@ pub const Reader = struct {
         return expr;
     }
 };
+
+/// Fast, zero-allocation scan of a Wasm binary for the `"cellaris.manifest"`
+/// custom section (section ID 0). Returns the raw UTF-8 TOML slice inside `bytes`,
+/// or `null` if no manifest custom section is present.
+pub fn extractManifestToml(bytes: []const u8) ?[]const u8 {
+    var r = Reader{ .bytes = bytes };
+    const magic = r.take(4) catch return null;
+    if (!std.mem.eql(u8, magic, wasm_magic)) return null;
+    const ver = r.readU32Le() catch return null;
+    if (ver != wasm_version) return null;
+
+    while (r.pos < r.bytes.len) {
+        const sec_id = r.readByte() catch return null;
+        const sec_len = r.readU32Leb() catch return null;
+        const sec_bytes = r.take(sec_len) catch return null;
+        if (sec_id == 0) {
+            var sr = Reader{ .bytes = sec_bytes };
+            const sec_name = sr.readName() catch continue;
+            if (std.mem.eql(u8, sec_name, manifest_mod.custom_section_name)) {
+                return sr.bytes[sr.pos..];
+            }
+        }
+    }
+    return null;
+}
+
+/// Appends a Wasm Custom Section (`sec_id = 0`) named `sec_name` with `payload`
+/// to `wasm_bytes`, returning a newly allocated valid Wasm binary.
+pub fn appendCustomSection(
+    gpa: std.mem.Allocator,
+    wasm_bytes: []const u8,
+    sec_name: []const u8,
+    payload: []const u8,
+) ![]u8 {
+    var name_len_buf: [5]u8 = undefined;
+    const name_len_bytes = encodeU32Leb(@intCast(sec_name.len), &name_len_buf);
+    const sec_body_len: u32 = @intCast(name_len_bytes.len + sec_name.len + payload.len);
+    var sec_len_buf: [5]u8 = undefined;
+    const sec_len_bytes = encodeU32Leb(sec_body_len, &sec_len_buf);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, wasm_bytes.len + 1 + sec_len_bytes.len + sec_body_len);
+    out.appendSliceAssumeCapacity(wasm_bytes);
+    out.appendAssumeCapacity(0x00); // Custom section ID
+    out.appendSliceAssumeCapacity(sec_len_bytes);
+    out.appendSliceAssumeCapacity(name_len_bytes);
+    out.appendSliceAssumeCapacity(sec_name);
+    out.appendSliceAssumeCapacity(payload);
+    return out.toOwnedSlice(gpa);
+}
+
+fn encodeU32Leb(val: u32, out: *[5]u8) []const u8 {
+    var v = val;
+    var i: usize = 0;
+    while (true) {
+        var b: u8 = @intCast(v & 0x7f);
+        v >>= 7;
+        if (v != 0) b |= 0x80;
+        out[i] = b;
+        i += 1;
+        if (v == 0) break;
+    }
+    return out[0..i];
+}

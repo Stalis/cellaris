@@ -109,8 +109,7 @@ pub const RamFs = struct {
 
     fn checkPrefixAccess(session: *Session, prefix: []const u8) ufsi.ImplError!void {
         const p = getPrincipal(session) orelse return;
-        const has_right = p.hasRight(.list) or p.hasRight(.read);
-        if (!has_right) return error.PermissionDenied;
+        if (!p.hasRight(.list)) return error.PermissionDenied;
         const sc = p.scope();
         if (std.mem.eql(u8, sc, "*")) return;
         if (prefix.len == 0 or std.mem.eql(u8, prefix, "/")) return; // filtered in listEncodedSession
@@ -148,7 +147,16 @@ pub const RamFs = struct {
         flags: ufsi.OpenFlags,
     ) ufsi.ImplError!ufsi.FileHandle {
         if (mode.canRead()) try checkPathAccess(session, path, .read);
-        if (mode.canWrite() or flags.create or flags.truncate) try checkPathAccess(session, path, .write);
+        if (flags.truncate) {
+            try checkPathAccess(session, path, .write);
+        } else if (mode.canWrite() or flags.create) {
+            // Allow either full `write` or `append`-only capability on open.
+            if (getPrincipal(session)) |p| {
+                if (!p.allowsKey(path, .write) and !p.allowsKey(path, .append)) {
+                    return error.PermissionDenied;
+                }
+            }
+        }
 
         fs.namespace_mutex.lock();
         defer fs.namespace_mutex.unlock();
@@ -253,6 +261,14 @@ pub const RamFs = struct {
         file.rwlock.lock();
         defer file.rwlock.unlock();
 
+        // Enforce append-only capability: callers holding `append` without `write`
+        // may ONLY write at current EOF (`offset == file.data.items.len`).
+        if (getPrincipal(session)) |p| {
+            if (!p.hasRight(.write) and p.hasRight(.append)) {
+                if (offset != file.data.items.len) return error.PermissionDenied;
+            }
+        }
+
         // No sparse holes.
         if (offset > file.data.items.len) return error.InvalidOffset;
         const new_end = offset + data.len;
@@ -310,7 +326,11 @@ pub const RamFs = struct {
     }
 
     pub fn statSession(fs: *RamFs, session: *Session, path: []const u8) ufsi.ImplError!ufsi.Stat {
-        try checkPathAccess(session, path, .read);
+        if (getPrincipal(session)) |p| {
+            if (!p.allowsKey(path, .list) and !p.allowsKey(path, .read)) {
+                return error.PermissionDenied;
+            }
+        }
         return fs.stat(path);
     }
 
@@ -364,8 +384,7 @@ pub const RamFs = struct {
 
     pub fn removeSession(fs: *RamFs, session: *Session, path: []const u8) ufsi.ImplError!void {
         if (getPrincipal(session)) |p| {
-            // Allow either `.delete` or `.write` (when caller holds read_write) within scope.
-            if (!p.allowsKey(path, .delete) and !p.allowsKey(path, .write)) {
+            if (!p.allowsKey(path, .delete)) {
                 return error.PermissionDenied;
             }
         }

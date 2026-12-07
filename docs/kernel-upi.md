@@ -63,3 +63,59 @@ cellaris> svc enable myweb
 cellaris> svc start myweb
 cellaris> exit
 ```
+
+## 5. Embedded Service Manifests, Multi-Instance Providers & Named Port Wiring
+
+WebAssembly service binaries can carry a declarative UTF-8 TOML manifest directly in their header as Wasm Custom Section `"cellaris.manifest"` (built and validated at compile time via `embed-manifest`):
+
+```toml
+id = "file-server"
+description = "Read-only file storage service with separate audit log volume"
+kind = "daemon"
+
+[[provides]]
+port = "output"
+  [provides.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = ["ufsi:Read", "ufsi:ReadByte", "ufsi:ReadStream", "ufsi:Traverse"]
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = ["ufsi:Read", "ufsi:Traverse"]
+
+[[depends.required]]
+port = "logs"
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = ["ufsi:Traverse", "ufsi:Write", "ufsi:Append"]
+
+[[depends.optional]]
+port = "web-api"
+  [depends.optional.protocol]
+  id = "uni"
+  version = "v1"
+  capabilities = ["uni:RegisterPort", "uni:TcpServe", "uni:TcpRead", "uni:TcpWrite"]
+```
+
+- **Default & Named Providers**: Kernel services register under `<proto>://default` (e.g., `ufsi://default`), additional isolated RamFs volumes can be created via `svc volume create <name>` (`ufsi://<name>`), and user-space Wasm services exporting `[[provides]]` register live in-kernel IPC channels (`<proto>://<service>/<port>`, served via `USVC v1`).
+- **Fine-Grained Capability Enforcement**: Manifest capabilities (`ufsi:Read`, `ufsi:Write`, `ufsi:Append`, `ufsi:Traverse`, `uni:TcpServe`, `uni:TcpRead`, `uni:TcpWrite`, etc.) are enforced at the opcode level and checked at `svc bind` / `svc start` time.
+- **Port Discovery**: Guests discover multiple capabilities of the same interface by port name via `cellaris.cap_port(cap_id, ptr, cap)` (e.g. `UfsiClient.discoverPort("default")` and `UfsiClient.discoverPort("logs")`).
+
+Example workflow inside `cellsh.wasm`:
+
+```text
+cellaris> svc inspect /file-server.wasm
+cellaris> svc volume create logs
+cellaris> svc register file-server.wasm --name my-fs
+cellaris> svc bind my-fs logs ufsi://logs
+cellaris> svc config my-fs set log_file /audit.log
+cellaris> svc start my-fs
+cellaris> svc providers
+cellaris> svc register fs-reader.wasm --name reader
+cellaris> svc bind reader default ufsi://my-fs/output
+cellaris> svc start reader
+```

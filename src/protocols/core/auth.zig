@@ -37,11 +37,35 @@ pub const Rights = packed struct(u16) {
     delete: bool = false,
     list: bool = false,
     admin: bool = false,
-    reserved: u11 = 0,
+    /// Append-only write capability (e.g. `ufsi:Append`: writes only at EOF, no truncate).
+    append: bool = false,
+    /// Listener / server bind capability (e.g. `uni:RegisterPort`, `uni:TcpServe`).
+    serve: bool = false,
+    /// Outbound connection capability (e.g. `uni:TcpConnect`).
+    connect: bool = false,
+    reserved: u8 = 0,
 
+    pub const none: Rights = .{};
     pub const read_only: Rights = .{ .read = true, .list = true };
-    pub const read_write: Rights = .{ .read = true, .write = true, .delete = true, .list = true };
-    pub const all: Rights = .{ .read = true, .write = true, .delete = true, .list = true, .admin = true };
+    pub const read_write: Rights = .{
+        .read = true,
+        .write = true,
+        .delete = true,
+        .list = true,
+        .append = true,
+        .serve = true,
+        .connect = true,
+    };
+    pub const all: Rights = .{
+        .read = true,
+        .write = true,
+        .delete = true,
+        .list = true,
+        .admin = true,
+        .append = true,
+        .serve = true,
+        .connect = true,
+    };
 
     pub fn parseString(s: []const u8) error{InvalidRights}!Rights {
         var r: Rights = .{};
@@ -51,13 +75,165 @@ pub const Rights = packed struct(u16) {
             'd' => r.delete = true,
             'l' => r.list = true,
             'a' => r.admin = true,
+            'p' => r.append = true,
+            's' => r.serve = true,
+            'c' => r.connect = true,
             else => return error.InvalidRights,
         };
         return r;
     }
+
+    pub fn toInt(r: Rights) u16 {
+        return @bitCast(r);
+    }
+
+    pub fn fromInt(v: u16) Rights {
+        return @bitCast(v);
+    }
+
+    pub fn merge(a: Rights, b: Rights) Rights {
+        return @bitCast(@as(u16, @bitCast(a)) | @as(u16, @bitCast(b)));
+    }
+
+    pub fn intersect(a: Rights, b: Rights) Rights {
+        if (a.admin) return b;
+        if (b.admin) return a;
+        return @bitCast(@as(u16, @bitCast(a)) & @as(u16, @bitCast(b)));
+    }
+
+    /// Returns true if `superset` satisfies every right requested by `subset`.
+    pub fn satisfies(superset: Rights, subset: Rights) bool {
+        if (superset.admin) return true;
+        var eff = superset;
+        // Full `write` implies `append` capability.
+        if (eff.write) eff.append = true;
+        const sup_bits: u16 = @bitCast(eff);
+        const sub_bits: u16 = @bitCast(subset);
+        return (sup_bits & sub_bits) == sub_bits;
+    }
+
+    /// Maps a declarative manifest capability token (e.g. `"ufsi:Read"`, `"ufsi:Append"`,
+    /// `"uni:TcpServe"`, `"uci:Write"`) onto fine-grained `Rights` bits.
+    pub fn fromCapability(iface: wire.InterfaceId, cap_name: []const u8) error{UnknownCapability}!Rights {
+        // Strip optional "<iface>:" prefix (also tolerate minor prefix variations like "ufst:" for Traverse).
+        const colon = std.mem.indexOfScalar(u8, cap_name, ':');
+        const action = if (colon) |idx| cap_name[idx + 1 ..] else cap_name;
+        const prefix = if (colon) |idx| cap_name[0..idx] else "";
+
+        switch (iface) {
+            .ufsi => {
+                if (prefix.len > 0 and !std.mem.eql(u8, prefix, "ufsi") and !std.mem.eql(u8, prefix, "ufst")) {
+                    return error.UnknownCapability;
+                }
+                if (std.mem.eql(u8, action, "Read") or
+                    std.mem.eql(u8, action, "ReadByte") or
+                    std.mem.eql(u8, action, "ReadStream"))
+                {
+                    return .{ .read = true };
+                }
+                if (std.mem.eql(u8, action, "Write") or std.mem.eql(u8, action, "WriteStream")) {
+                    return .{ .write = true, .append = true };
+                }
+                if (std.mem.eql(u8, action, "Append")) {
+                    return .{ .append = true };
+                }
+                if (std.mem.eql(u8, action, "Traverse") or
+                    std.mem.eql(u8, action, "Travers") or
+                    std.mem.eql(u8, action, "List") or
+                    std.mem.eql(u8, action, "Stat"))
+                {
+                    return .{ .list = true };
+                }
+                if (std.mem.eql(u8, action, "Delete") or
+                    std.mem.eql(u8, action, "Remove") or
+                    std.mem.eql(u8, action, "Rename"))
+                {
+                    return .{ .delete = true };
+                }
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) {
+                    return Rights.all;
+                }
+            },
+            .uni => {
+                if (prefix.len > 0 and !std.mem.eql(u8, prefix, "uni")) return error.UnknownCapability;
+                if (std.mem.eql(u8, action, "RegisterPort") or
+                    std.mem.eql(u8, action, "TcpServe") or
+                    std.mem.eql(u8, action, "Listen") or
+                    std.mem.eql(u8, action, "Accept"))
+                {
+                    return .{ .serve = true };
+                }
+                if (std.mem.eql(u8, action, "TcpRead") or std.mem.eql(u8, action, "Recv")) {
+                    return .{ .read = true };
+                }
+                if (std.mem.eql(u8, action, "TcpWrite") or std.mem.eql(u8, action, "Send")) {
+                    return .{ .write = true };
+                }
+                if (std.mem.eql(u8, action, "TcpConnect") or std.mem.eql(u8, action, "Connect")) {
+                    return .{ .connect = true };
+                }
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) {
+                    return Rights.all;
+                }
+            },
+            .uci => {
+                if (prefix.len > 0 and !std.mem.eql(u8, prefix, "uci")) return error.UnknownCapability;
+                if (std.mem.eql(u8, action, "Read") or std.mem.eql(u8, action, "Get")) return .{ .read = true };
+                if (std.mem.eql(u8, action, "Write") or std.mem.eql(u8, action, "Set")) return .{ .write = true };
+                if (std.mem.eql(u8, action, "Delete")) return .{ .delete = true };
+                if (std.mem.eql(u8, action, "List") or std.mem.eql(u8, action, "Traverse")) return .{ .list = true };
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) return Rights.all;
+            },
+            .upi => {
+                if (prefix.len > 0 and !std.mem.eql(u8, prefix, "upi")) return error.UnknownCapability;
+                if (std.mem.eql(u8, action, "Read") or std.mem.eql(u8, action, "List") or std.mem.eql(u8, action, "Inspect")) {
+                    return .{ .read = true, .list = true };
+                }
+                if (std.mem.eql(u8, action, "Spawn") or std.mem.eql(u8, action, "Control") or std.mem.eql(u8, action, "Manage")) {
+                    return .{ .read = true, .write = true, .list = true };
+                }
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) return Rights.all;
+            },
+            .uconi => {
+                if (prefix.len > 0 and !std.mem.eql(u8, prefix, "uconi")) return error.UnknownCapability;
+                if (std.mem.eql(u8, action, "Read")) return .{ .read = true };
+                if (std.mem.eql(u8, action, "Write")) return .{ .write = true };
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) return Rights.all;
+            },
+            .uti => {
+                return Rights.all;
+            },
+            else => {
+                if (std.mem.eql(u8, action, "Read")) return .{ .read = true };
+                if (std.mem.eql(u8, action, "Write")) return .{ .write = true };
+                if (std.mem.eql(u8, action, "Admin") or std.mem.eql(u8, action, "*")) return Rights.all;
+            },
+        }
+        return error.UnknownCapability;
+    }
+
+    pub fn formatShort(r: Rights, out: []u8) []const u8 {
+        var pos: usize = 0;
+        if (r.admin) {
+            if (pos < out.len) { out[pos] = 'a'; pos += 1; }
+            return out[0..pos];
+        }
+        if (r.read and pos < out.len) { out[pos] = 'r'; pos += 1; }
+        if (r.write and pos < out.len) { out[pos] = 'w'; pos += 1; }
+        if (r.append and !r.write and pos < out.len) { out[pos] = 'p'; pos += 1; }
+        if (r.delete and pos < out.len) { out[pos] = 'd'; pos += 1; }
+        if (r.list and pos < out.len) { out[pos] = 'l'; pos += 1; }
+        if (r.serve and pos < out.len) { out[pos] = 's'; pos += 1; }
+        if (r.connect and pos < out.len) { out[pos] = 'c'; pos += 1; }
+        if (pos == 0 and out.len > 0) {
+            out[0] = '-';
+            pos = 1;
+        }
+        return out[0..pos];
+    }
 };
 
-pub const RightKind = enum { read, write, delete, list, admin };
+pub const RightKind = enum { read, write, delete, list, admin, append, serve, connect };
 
 /// Verified identity and authorization scope attached to an authenticated session.
 pub const Principal = struct {
@@ -84,6 +260,9 @@ pub const Principal = struct {
             .delete => self.rights.delete,
             .list => self.rights.list,
             .admin => self.rights.admin,
+            .append => self.rights.append or self.rights.write,
+            .serve => self.rights.serve,
+            .connect => self.rights.connect,
         };
     }
 

@@ -530,3 +530,320 @@ test "kernel service manager: startEnabledUnits auto-spawns enabled UCI units" {
     try std.testing.expectEqual(upi.ServiceState.exited, res.state);
     try std.testing.expectEqual(@as(i32, 0), res.exit_code);
 }
+
+test "manifest parser: parses provides, required, optional ports and rejects invalid specs" {
+    const manifest = cellaris.manifest;
+
+    const example_toml =
+        \\id = "file-server"
+        \\description = "Server for file storage"
+        \\
+        \\[[provides]]
+        \\port = "output"
+        \\
+        \\  [provides.protocol]
+        \\  id = "ufsi"
+        \\  version = "v1"
+        \\  capabilities = [
+        \\  "ufsi:Read",
+        \\  "ufsi:ReadByte",
+        \\  "ufsi:ReadStream",
+        \\  "ufsi:Traverse"
+        \\]
+        \\
+        \\[[depends.required]]
+        \\[depends.required.protocol]
+        \\id = "ufsi"
+        \\version = "v1"
+        \\capabilities = [
+        \\  "ufsi:Read",
+        \\  "ufsi:Traverse"
+        \\]
+        \\
+        \\[[depends.required]]
+        \\port = "logs"
+        \\
+        \\  [depends.required.protocol]
+        \\  id = "ufsi"
+        \\  version = "v1"
+        \\  capabilities = [ "ufsi:Traverse", "ufsi:Write", "ufsi:Append" ]
+        \\
+        \\[[depends.optional]]
+        \\port = "web-api"
+        \\
+        \\  [depends.optional.protocol]
+        \\  id = "uni"
+        \\  version = "v1"
+        \\  capabilities = [
+        \\  "uni:RegisterPort",
+        \\  "uni:TcpServe",
+        \\  "uni:TcpRead",
+        \\  "uni:TcpWrite"
+        \\]
+    ;
+
+    const m = try manifest.parse(example_toml);
+    try std.testing.expectEqualStrings("file-server", m.id());
+    try std.testing.expectEqualStrings("Server for file storage", m.description());
+    try std.testing.expectEqual(@as(usize, 1), m.provides().len);
+    try std.testing.expectEqualStrings("output", m.provides()[0].port());
+    try std.testing.expectEqual(cellaris.wire.InterfaceId.ufsi, m.provides()[0].interface);
+    try std.testing.expect(m.provides()[0].rights.read);
+    try std.testing.expect(m.provides()[0].rights.list);
+    try std.testing.expect(!m.provides()[0].rights.write);
+
+    try std.testing.expectEqual(@as(usize, 3), m.depends().len);
+    // Omitted port defaults to "default"
+    try std.testing.expectEqualStrings("default", m.depends()[0].port());
+    try std.testing.expect(m.depends()[0].required);
+    try std.testing.expectEqualStrings("logs", m.depends()[1].port());
+    try std.testing.expect(m.depends()[1].required);
+    try std.testing.expect(m.depends()[1].rights.write);
+    try std.testing.expect(m.depends()[1].rights.append);
+    try std.testing.expect(!m.depends()[1].rights.read);
+    try std.testing.expectEqualStrings("web-api", m.depends()[2].port());
+    try std.testing.expect(!m.depends()[2].required);
+    try std.testing.expect(m.depends()[2].rights.serve);
+    try std.testing.expect(m.depends()[2].rights.read);
+    try std.testing.expect(m.depends()[2].rights.write);
+
+    // Duplicate port name rejected
+    const dup_toml =
+        \\id = "bad"
+        \\[[depends.required]]
+        \\port = "logs"
+        \\  [depends.required.protocol]
+        \\  id = "ufsi"
+        \\  version = "v1"
+        \\  capabilities = ["ufsi:Read"]
+        \\[[depends.optional]]
+        \\port = "logs"
+        \\  [depends.optional.protocol]
+        \\  id = "ufsi"
+        \\  version = "v1"
+        \\  capabilities = ["ufsi:Write"]
+    ;
+    try std.testing.expectError(error.DuplicatePort, manifest.parse(dup_toml));
+}
+
+test "fine-grained capabilities: ufsi:Append enforces append-only and ufsi:Traverse denies read" {
+    const gpa = std.testing.allocator;
+    const key = auth.deriveKey("fine-grained-cap-test");
+
+    var fs = cellaris.ramfs.RamFs.initFreestanding(gpa, .{});
+    defer fs.deinit();
+
+    // Append-only session (ufsi:Traverse + ufsi:Append, NO ufsi:Write, NO ufsi:Read)
+    var append_sess: cellaris.ramfs.SessionState = undefined;
+    fs.initSession(&append_sess);
+    defer fs.deinitSession(&append_sess);
+
+    const append_rights = auth.Rights.merge(
+        try auth.Rights.fromCapability(.ufsi, "ufsi:Traverse"),
+        try auth.Rights.fromCapability(.ufsi, "ufsi:Append"),
+    );
+    const append_tok = try auth.mintToken(&key, .{
+        .interface = .ufsi,
+        .interface_version = 1,
+        .subject = "logger",
+        .scope = "*",
+        .rights = append_rights,
+    });
+    fs.onAuthenticated(&append_sess, try auth.verifyToken(&key, &append_tok, .ufsi, 1, 0));
+
+    // Read is denied, truncate is denied
+    try std.testing.expectError(error.PermissionDenied, fs.open(&append_sess, "/audit.log", .read, .{}));
+    try std.testing.expectError(error.PermissionDenied, fs.open(&append_sess, "/audit.log", .write, .{ .create = true, .truncate = true }));
+
+    // Create + append at EOF succeeds
+    const h = try fs.open(&append_sess, "/audit.log", .write, .{ .create = true });
+    defer fs.close(&append_sess, h) catch {};
+    _ = try fs.write(&append_sess, h, 0, "line1\n");
+    _ = try fs.write(&append_sess, h, 6, "line2\n");
+
+    // Overwriting earlier offset (0 != 12) is denied!
+    try std.testing.expectError(error.PermissionDenied, fs.write(&append_sess, h, 0, "hack!"));
+
+    // Traverse allows stat & list
+    const st = try fs.statSession(&append_sess, "/audit.log");
+    try std.testing.expect(st.exists);
+    try std.testing.expectEqual(@as(u64, 12), st.size);
+}
+
+test "manifest registry & Wasm-to-Wasm IPC: file-server provides ufsi://my-fs/output with isolated logs volume" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
+    defer kern.deinit();
+
+    const fs_srv_bytes = try readFile(gpa, io, build_options.file_server_wasm_path);
+    defer gpa.free(fs_srv_bytes);
+    const fs_rdr_bytes = try readFile(gpa, io, build_options.fs_reader_wasm_path);
+    defer gpa.free(fs_rdr_bytes);
+
+    // Verify embedded custom section "cellaris.manifest" is present in the binary header
+    const raw_toml = cellaris.wasm.module.extractManifestToml(fs_srv_bytes) orelse return error.TestUnexpectedResult;
+    const parsed = try cellaris.manifest.parse(raw_toml);
+    try std.testing.expectEqualStrings("file-server", parsed.id());
+
+    try kern.installModule("/file-server.wasm", fs_srv_bytes);
+    try kern.installModule("/fs-reader.wasm", fs_rdr_bytes);
+    try kern.installModule("/hello.txt", "Secret data served through Wasm file-server!");
+
+    // 1. Create a separate isolated RamFs volume `ufsi://logs`
+    const logs_vol = try kern.createVolume("logs");
+
+    // 2. Register `file-server.wasm` as `my-fs`
+    var txt_buf: [2048]u8 = undefined;
+    const reg_out = try kern.registerService(.{
+        .name = "my-fs",
+        .module_path = "/file-server.wasm",
+    }, &txt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, reg_out, "ufsi://my-fs/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg_out, "default (ufsi/v1 rl) -> ufsi://default") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg_out, "logs (ufsi/v1 wl) -> UNBOUND") != null);
+
+    // Starting before binding required named port `logs` MUST fail
+    try std.testing.expectError(error.UnboundDependency, kern.startRegisteredService("my-fs"));
+
+    // Binding write-capable `logs` port to read-only `ufsi://my-fs/output` MUST fail capability check
+    try std.testing.expectError(error.IncompatibleCapabilities, kern.bindPort(.{
+        .service_name = "my-fs",
+        .port_name = "logs",
+        .target_uri = "ufsi://my-fs/output",
+    }, &txt_buf));
+
+    // 3. Bind `logs` to isolated volume `ufsi://logs` and configure custom audit log path
+    _ = try kern.bindPort(.{
+        .service_name = "my-fs",
+        .port_name = "logs",
+        .target_uri = "ufsi://logs",
+    }, &txt_buf);
+    try kern.seedConfig("my-fs.log_file", "/custom-audit.log");
+
+    // 4. Start `my-fs` daemon -> activates `ufsi://my-fs/output` IPC channel
+    const srv_sid = try kern.startRegisteredService("my-fs");
+
+    // 5. Register `fs-reader.wasm` as `reader` and bind its `default` port to `ufsi://my-fs/output`
+    _ = try kern.registerService(.{
+        .name = "reader",
+        .module_path = "/fs-reader.wasm",
+    }, &txt_buf);
+    _ = try kern.bindPort(.{
+        .service_name = "reader",
+        .port_name = "default",
+        .target_uri = "ufsi://my-fs/output",
+    }, &txt_buf);
+
+    // 6. Start `reader` -> sends UFSI requests over kernel IPC INTO `my-fs` Wasm daemon!
+    const rdr_sid = try kern.startRegisteredService("reader");
+    const rdr_res = try kern.waitService(rdr_sid);
+    try std.testing.expectEqual(upi.ServiceState.exited, rdr_res.state);
+    try std.testing.expectEqual(@as(i32, 0), rdr_res.exit_code);
+
+    const rdr_logs = try kern.copyLogs(gpa, rdr_sid);
+    defer gpa.free(rdr_logs);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "Secret data served through Wasm file-server!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "write denied as expected (PermissionDenied)") != null);
+
+    // 7. Verify `my-fs` wrote audit log ONLY to isolated `ufsi://logs` volume, NOT `ufsi://default`!
+    try std.testing.expect(!kern.fs.stat("/custom-audit.log").exists);
+    const audit_st = logs_vol.stat("/custom-audit.log");
+    try std.testing.expect(audit_st.exists);
+    {
+        var sess: cellaris.ramfs.SessionState = undefined;
+        logs_vol.initSession(&sess);
+        defer logs_vol.deinitSession(&sess);
+        const h = try logs_vol.open(&sess, "/custom-audit.log", .read, .{});
+        defer logs_vol.close(&sess, h) catch {};
+        var abuf: [512]u8 = undefined;
+        const rr = try logs_vol.read(&sess, h, 0, &abuf);
+        const audit_txt = abuf[0..rr.len];
+        try std.testing.expect(std.mem.indexOf(u8, audit_txt, "START file-server") != null);
+        try std.testing.expect(std.mem.indexOf(u8, audit_txt, "STAT /hello.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, audit_txt, "OPEN /hello.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, audit_txt, "DENY OPEN(write) /forbidden-write.txt") != null);
+    }
+
+    // 8. Switch default UFSI provider to `ufsi://my-fs/output` and verify new service auto-routes to it
+    try kern.setDefaultProvider(.ufsi, "ufsi://my-fs/output");
+    _ = try kern.registerService(.{
+        .name = "reader2",
+        .module_path = "/fs-reader.wasm",
+    }, &txt_buf);
+    const rdr2_sid = try kern.startRegisteredService("reader2");
+    const rdr2_res = try kern.waitService(rdr2_sid);
+    try std.testing.expectEqual(@as(i32, 0), rdr2_res.exit_code);
+
+    // Cleanly stop provider daemon
+    try kern.stopService(srv_sid);
+    const srv_res = try kern.waitService(srv_sid);
+    try std.testing.expectEqual(upi.ServiceState.killed, srv_res.state);
+}
+
+test "cellsh.wasm: svc register, inspect, volume create, bind, config, providers, and start end-to-end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script =
+        \\write /doc.txt Hello via Cellaris manifest IPC!
+        \\svc inspect /file-server.wasm
+        \\svc volume create auditvol
+        \\svc register file-server.wasm --name my-fs
+        \\svc bind my-fs logs ufsi://auditvol
+        \\svc config my-fs set log_file /my-audit.log
+        \\svc inspect my-fs
+        \\svc start my-fs
+        \\svc providers
+        \\svc register fs-reader.wasm --name doc-reader
+        \\svc bind doc-reader default ufsi://my-fs/output
+        \\svc config doc-reader set path /doc.txt
+        \\svc start doc-reader
+        \\svc stop my-fs
+        \\exit
+        \\
+    ;
+
+    const con = try cellaris.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
+    defer con.deinit();
+
+    const kern = try kernel_mod.Kernel.init(gpa, io, .{ .console = con });
+    defer kern.deinit();
+
+    const mods = [_]struct { path: []const u8, bin: []const u8 }{
+        .{ .path = "/cellsh.wasm", .bin = build_options.cellsh_wasm_path },
+        .{ .path = "/file-server.wasm", .bin = build_options.file_server_wasm_path },
+        .{ .path = "/fs-reader.wasm", .bin = build_options.fs_reader_wasm_path },
+    };
+    for (mods) |m| {
+        const bytes = try readFile(gpa, io, m.bin);
+        defer gpa.free(bytes);
+        try kern.installModule(m.path, bytes);
+    }
+
+    const cellsh_sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .never,
+        .fuel = 0,
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
+        .grants = &.{
+            .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
+            .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = auth.Rights.all, .scope = "*" },
+        },
+    });
+    const wres = try kern.waitService(cellsh_sid);
+    try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
+
+    const out = try con.capturedOutput(gpa);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Manifest: file-server (/file-server.wasm)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "created volume ufsi://auditvol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bound my-fs.logs -> ufsi://auditvol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ufsi://my-fs/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hello via Cellaris manifest IPC!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "write denied as expected (PermissionDenied)") != null);
+}

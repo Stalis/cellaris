@@ -145,7 +145,7 @@ pub const NetService = struct {
     }
 
     pub fn allowsListen(principal: *const auth.Principal, host: []const u8, port: u16) bool {
-        if (!principal.hasRight(.write)) return false;
+        if (!principal.hasRight(.serve)) return false;
         const sc = principal.scope();
         if (std.mem.eql(u8, sc, "*")) return true;
         if (sc.len == 0) return false;
@@ -359,6 +359,13 @@ pub const NetService = struct {
                 self.mutex.unlock(self.io);
             },
             .accept => |r| {
+                if (self.options.principal) |*p| {
+                    if (!p.hasRight(.serve)) {
+                        self.failOpLocked(op_id, .permission_denied);
+                        self.mutex.unlock(self.io);
+                        return op_id;
+                    }
+                }
                 const l_idx = self.lookupListenerLocked(r.listener) orelse {
                     self.failOpLocked(op_id, .invalid_handle);
                     self.mutex.unlock(self.io);
@@ -375,6 +382,13 @@ pub const NetService = struct {
                 };
             },
             .recv => |r| {
+                if (self.options.principal) |*p| {
+                    if (!p.hasRight(.read)) {
+                        self.failOpLocked(op_id, .permission_denied);
+                        self.mutex.unlock(self.io);
+                        return op_id;
+                    }
+                }
                 const c_idx = self.lookupConnLocked(r.conn) orelse {
                     self.failOpLocked(op_id, .invalid_handle);
                     self.mutex.unlock(self.io);
@@ -391,6 +405,13 @@ pub const NetService = struct {
                 };
             },
             .send => |r| {
+                if (self.options.principal) |*p| {
+                    if (!p.hasRight(.write)) {
+                        self.failOpLocked(op_id, .permission_denied);
+                        self.mutex.unlock(self.io);
+                        return op_id;
+                    }
+                }
                 const c_idx = self.lookupConnLocked(r.conn) orelse {
                     self.failOpLocked(op_id, .invalid_handle);
                     self.mutex.unlock(self.io);

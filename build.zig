@@ -215,6 +215,64 @@ pub fn build(b: *std.Build) void {
     rogue_guest_wasm.entry = .disabled;
     rogue_guest_wasm.rdynamic = true;
 
+    // Build-time manifest embedder tool (inserts validated TOML into Wasm custom section "cellaris.manifest")
+    const embed_manifest_exe = b.addExecutable(.{
+        .name = "embed-manifest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/embed_manifest.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "manifest", .module = b.createModule(.{
+                    .root_source_file = b.path("src/protocols/core/manifest.zig"),
+                    .target = b.graph.host,
+                }) },
+            },
+        }),
+    });
+
+    // Manifest-driven Wasm service: file-server.wasm (provides ufsi/v1 "output", depends on "default" + "logs" + optional "web-api")
+    const file_server_raw = b.addExecutable(.{
+        .name = "file-server-raw",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/file_server.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    file_server_raw.entry = .disabled;
+    file_server_raw.rdynamic = true;
+
+    const embed_file_server = b.addRunArtifact(embed_manifest_exe);
+    embed_file_server.addArtifactArg(file_server_raw);
+    embed_file_server.addFileArg(b.path("src/guest/apps/file_server.toml"));
+    const file_server_wasm = embed_file_server.addOutputFileArg("file-server.wasm");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(file_server_wasm, "file-server.wasm").step);
+
+    // Manifest-driven Wasm consumer: fs-reader.wasm (depends on "default" ufsi/v1 read+traverse)
+    const fs_reader_raw = b.addExecutable(.{
+        .name = "fs-reader-raw",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/apps/fs_reader.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
+            },
+        }),
+    });
+    fs_reader_raw.entry = .disabled;
+    fs_reader_raw.rdynamic = true;
+
+    const embed_fs_reader = b.addRunArtifact(embed_manifest_exe);
+    embed_fs_reader.addArtifactArg(fs_reader_raw);
+    embed_fs_reader.addFileArg(b.path("src/guest/apps/fs_reader.toml"));
+    const fs_reader_wasm = embed_fs_reader.addOutputFileArg("fs-reader.wasm");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(fs_reader_wasm, "fs-reader.wasm").step);
+
     // -------------------------------------------------------------------------
     // Bare-Metal aarch64 Kernel (`zig-out/bin/cellaris-kernel.elf`, QEMU `virt`)
     // -------------------------------------------------------------------------
@@ -250,6 +308,8 @@ pub fn build(b: *std.Build) void {
     kernel_root_mod.addAnonymousImport("uti-app.wasm", .{ .root_source_file = uti_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("upi-app.wasm", .{ .root_source_file = upi_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("rogue-app.wasm", .{ .root_source_file = rogue_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("file-server.wasm", .{ .root_source_file = file_server_wasm });
+    kernel_root_mod.addAnonymousImport("fs-reader.wasm", .{ .root_source_file = fs_reader_wasm });
 
     const kernel_elf = b.addExecutable(.{
         .name = "cellaris-kernel.elf",
@@ -297,6 +357,8 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("cellsh_wasm_path", cellsh_guest_wasm.getEmittedBin());
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("file_server_wasm_path", file_server_wasm);
+    test_options.addOptionPath("fs_reader_wasm_path", fs_reader_wasm);
 
     const test_options_mod = test_options.createModule();
 

@@ -1116,6 +1116,12 @@ pub const Instance = struct {
                 const cap_id = asI32(try popVal(fiber));
                 try self.pushVal(fiber, fromI32(self.host.capInfo(mem, cap_id, out_ptr)));
             },
+            .cap_port => {
+                const out_cap = asI32(try popVal(fiber));
+                const out_ptr = asI32(try popVal(fiber));
+                const cap_id = asI32(try popVal(fiber));
+                try self.pushVal(fiber, fromI32(self.host.capPort(mem, cap_id, out_ptr, out_cap)));
+            },
             .submit => {
                 const out_op_id_ptr = asI32(try popVal(fiber));
                 const req_len = asI32(try popVal(fiber));

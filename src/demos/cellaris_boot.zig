@@ -39,6 +39,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .disk = "zig-out/bin/uti-app.wasm", .ufsi = "/uti-app.wasm" },
         .{ .disk = "zig-out/bin/upi-app.wasm", .ufsi = "/upi-app.wasm" },
         .{ .disk = "zig-out/bin/http-server.wasm", .ufsi = "/http-server.wasm" },
+        .{ .disk = "zig-out/bin/file-server.wasm", .ufsi = "/file-server.wasm" },
+        .{ .disk = "zig-out/bin/fs-reader.wasm", .ufsi = "/fs-reader.wasm" },
         .{ .disk = "guests/ts/build/ts-http-server.wasm", .ufsi = "/ts-http-server.wasm" },
     };
 

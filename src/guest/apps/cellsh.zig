@@ -141,21 +141,28 @@ fn cmdHelp() void {
 
 fn svcHelp() void {
     g_con.write(
-        \\svc — Cellaris Service Manager (systemctl-style, backed by UPI v1 + UCI v1)
+        \\svc — Cellaris Service Manager (manifest-driven, backed by UPI v1 + UCI v1)
         \\  svc list | ls                           List all kernel & Wasm services
         \\  svc status <name|sid>                   Show detailed status, metrics & recent logs
-        \\  svc run <mod> [--as <name>] [--daemon]  Spawn new service directly from a .wasm binary
-        \\      [--restart never|on-failure|always]
-        \\      [--grant <spec>...] [&]             Specs: ufsi[:scope][:ro|rw], uci:<scope>[:ro|rw], uni:<scope>, upi[:ro|rw]
-        \\  svc start <name> [&]                    Start a defined unit from UCI (or restart stopped service)
+        \\  svc register <mod.wasm> [--name <n>]    Register a service from its embedded manifest
+        \\      [--daemon|--oneshot] [--restart <p>]
+        \\  svc inspect | show <mod.wasm | name>    Show embedded manifest, bindings & config
+        \\  svc bind <svc> <port> <uri>             Wire dependency port to a provider URI
+        \\      [--scope <sc>] [--rights <spec>]    Example: svc bind my-fs logs ufsi://logs
+        \\  svc unbind <svc> <port>                 Remove binding for a dependency port
+        \\  svc config <svc> set|get|del|list ...   Manage service config (<svc>.<key> in UCI)
+        \\  svc providers                           List all service providers & default routes
+        \\  svc set-default <proto> <uri>           Change default provider for <proto>://default
+        \\  svc volume create <name>                Create an isolated RamFs volume (ufsi://<name>)
+        \\  svc start <name> [&]                    Start a registered/defined unit
         \\  svc stop <name|sid>                     Stop a running service (UPI.STOP)
-        \\  svc restart <name|sid> [&]              Restart an existing service keeping its grants (UPI.RESTART)
-        \\  svc logs <name|sid>                     Show full captured logs of a service (UPI.LOGS)
-        \\  svc units                               List declarative service units stored in UCI
+        \\  svc restart <name|sid> [&]              Restart an existing service keeping its grants
+        \\  svc logs <name|sid>                     Show full captured logs of a service
+        \\  svc run <mod> [--as <name>] [--daemon]  Spawn ad-hoc service directly from a .wasm binary
+        \\      [--restart never|on-failure|always] [--grant <spec>...] [&]
+        \\  svc units                               List registered & defined service units
         \\  svc define <name> <mod> [--daemon|--oneshot] [--restart <pol>] [--grant <spec>...]
-        \\  svc enable <name>                       Enable unit for automatic start on kernel boot
-        \\  svc disable <name>                      Disable unit autostart
-        \\  svc undefine <name>                     Remove unit definition from UCI
+        \\  svc enable | disable | undefine <name>  Control boot autostart or remove unit
         \\
     ) catch {};
 }
@@ -171,6 +178,22 @@ fn cmdSvc(args: [][]const u8) void {
         svcList();
     } else if (std.mem.eql(u8, sub, "status")) {
         svcStatus(rest);
+    } else if (std.mem.eql(u8, sub, "register")) {
+        svcRegister(rest);
+    } else if (std.mem.eql(u8, sub, "inspect") or std.mem.eql(u8, sub, "show")) {
+        svcInspect(rest);
+    } else if (std.mem.eql(u8, sub, "bind")) {
+        svcBind(rest);
+    } else if (std.mem.eql(u8, sub, "unbind")) {
+        svcUnbind(rest);
+    } else if (std.mem.eql(u8, sub, "config") or std.mem.eql(u8, sub, "cfg")) {
+        svcConfig(rest);
+    } else if (std.mem.eql(u8, sub, "providers")) {
+        svcProviders();
+    } else if (std.mem.eql(u8, sub, "set-default")) {
+        svcSetDefault(rest);
+    } else if (std.mem.eql(u8, sub, "volume") or std.mem.eql(u8, sub, "vol")) {
+        svcVolume(rest);
     } else if (std.mem.eql(u8, sub, "run")) {
         svcRun(rest);
     } else if (std.mem.eql(u8, sub, "start")) {
@@ -199,10 +222,12 @@ fn cmdSvc(args: [][]const u8) void {
 fn cmdCaps() void {
     const count = cellaris.abi.cap_count();
     g_con.printFmt("Granted capabilities ({d}):\n", .{count});
+    var pbuf: [64]u8 = undefined;
     var id: i32 = 1;
     while (id <= count) : (id += 1) {
         if (cellaris.getCapInfo(id)) |info| {
-            g_con.printFmt("  cap {d}: {s}/v{d}\n", .{ id, ifaceName(info.interface), info.version });
+            const port = cellaris.getCapPort(id, &pbuf) orelse "default";
+            g_con.printFmt("  cap {d}: {s}/v{d} (port={s})\n", .{ id, ifaceName(info.interface), info.version, port });
         }
     }
 }
@@ -602,6 +627,299 @@ fn svcDefine(args: [][]const u8) void {
     });
 }
 
+fn normalizeModPath(raw: []const u8, buf: []u8) []const u8 {
+    if (raw.len > 0 and raw[0] == '/') return raw;
+    return std.fmt.bufPrint(buf, "/{s}", .{raw}) catch raw;
+}
+
+fn svcRegister(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc register <module.wasm> [--name <name>] [--daemon|--oneshot] [--restart <pol>]\n") catch {};
+        return;
+    }
+
+    var path_buf: [upi.max_module_len]u8 = undefined;
+    const mod_path = normalizeModPath(args[0], &path_buf);
+    var name: []const u8 = defaultNameFromModule(mod_path);
+    var kind_hint: u8 = 0;
+    var restart_hint: u8 = 0;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if ((std.mem.eql(u8, a, "--name") or std.mem.eql(u8, a, "--as")) and i + 1 < args.len) {
+            i += 1;
+            name = args[i];
+        } else if (std.mem.eql(u8, a, "--oneshot")) {
+            kind_hint = 1;
+        } else if (std.mem.eql(u8, a, "--daemon")) {
+            kind_hint = 2;
+        } else if (std.mem.eql(u8, a, "--restart") and i + 1 < args.len) {
+            i += 1;
+            const rp = parseRestartPolicy(args[i]) orelse {
+                g_con.printFmt("error: invalid restart policy '{s}'\n", .{args[i]});
+                return;
+            };
+            restart_hint = switch (rp) {
+                .never => 1,
+                .on_failure => 2,
+                .always => 3,
+            };
+        } else {
+            g_con.printFmt("error: unknown flag '{s}'\n", .{a});
+            return;
+        }
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    const summary = proc.register(.{
+        .kind_hint = kind_hint,
+        .restart_hint = restart_hint,
+        .name = name,
+        .module_path = mod_path,
+    }, &out_buf) catch |err| {
+        g_con.printFmt("svc register failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(summary) catch {};
+}
+
+fn svcInspect(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 1) {
+        g_con.write("usage: svc inspect <module.wasm | service_name>\n") catch {};
+        return;
+    }
+    var path_buf: [upi.max_module_len]u8 = undefined;
+    const target = if (std.mem.endsWith(u8, args[0], ".wasm") and args[0][0] != '/')
+        normalizeModPath(args[0], &path_buf)
+    else
+        args[0];
+
+    var out_buf: [4096]u8 = undefined;
+    const summary = proc.inspect(target, &out_buf) catch |err| {
+        g_con.printFmt("svc inspect failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(summary) catch {};
+
+    // For registered services, also display any `<name>.*` keys configured in UCI.
+    if (target.len > 0 and target[0] != '/') {
+        if (g_uci) |cfg| {
+            var pfx_buf: [96]u8 = undefined;
+            if (std.fmt.bufPrint(&pfx_buf, "{s}.", .{target})) |pfx| {
+                var lbuf: [1024]u8 = undefined;
+                if (cfg.list(pfx, &lbuf)) |kl| {
+                    if (kl.count > 0) {
+                        g_con.write("  Config:\n") catch {};
+                        var it = kl.iterator();
+                        while (it.next()) |k| {
+                            var vbuf: [256]u8 = undefined;
+                            const v = (cfg.get(k, &vbuf) catch null) orelse "";
+                            g_con.printFmt("    - {s} = {s}\n", .{ k[pfx.len..], v });
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+}
+
+fn svcBind(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 3) {
+        g_con.write("usage: svc bind <service> <port> <target_uri> [--scope <scope>] [--rights <ro|rw|all|rwdlpsc>]\n") catch {};
+        return;
+    }
+    const svc_name = args[0];
+    const port_name = args[1];
+    const target_uri = args[2];
+    var scope: []const u8 = "*";
+    var rights_override: u16 = 0;
+
+    var i: usize = 3;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--scope") and i + 1 < args.len) {
+            i += 1;
+            scope = args[i];
+        } else if (std.mem.eql(u8, a, "--rights") and i + 1 < args.len) {
+            i += 1;
+            const r = if (std.mem.eql(u8, args[i], "ro"))
+                auth.Rights.read_only
+            else if (std.mem.eql(u8, args[i], "rw"))
+                auth.Rights.read_write
+            else if (std.mem.eql(u8, args[i], "all"))
+                auth.Rights.all
+            else
+                auth.Rights.parseString(args[i]) catch {
+                    g_con.printFmt("error: invalid rights '{s}'\n", .{args[i]});
+                    return;
+                };
+            rights_override = r.toInt();
+        } else {
+            g_con.printFmt("error: unknown flag '{s}'\n", .{a});
+            return;
+        }
+    }
+
+    var out_buf: [1024]u8 = undefined;
+    const summary = proc.bind(.{
+        .service_name = svc_name,
+        .port_name = port_name,
+        .target_uri = target_uri,
+        .scope = scope,
+        .rights_override = rights_override,
+    }, &out_buf) catch |err| {
+        g_con.printFmt("svc bind failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(summary) catch {};
+}
+
+fn svcUnbind(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: svc unbind <service> <port>\n") catch {};
+        return;
+    }
+    proc.unbind(args[0], args[1]) catch |err| {
+        g_con.printFmt("svc unbind failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("unbound {s}.{s}\n", .{ args[0], args[1] });
+}
+
+fn svcConfig(args: [][]const u8) void {
+    const cfg = g_uci orelse {
+        g_con.write("error: no UCI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: svc config <service> set <key> <val...> | get <key> | del <key> | list\n") catch {};
+        return;
+    }
+    const svc_name = args[0];
+    const sub = args[1];
+    var kbuf: [128]u8 = undefined;
+
+    if (std.mem.eql(u8, sub, "set") and args.len >= 4) {
+        const full_key = std.fmt.bufPrint(&kbuf, "{s}.{s}", .{ svc_name, args[2] }) catch return;
+        var vbuf: [512]u8 = undefined;
+        var vlen: usize = 0;
+        for (args[3..], 0..) |part, idx| {
+            if (idx > 0 and vlen < vbuf.len) {
+                vbuf[vlen] = ' ';
+                vlen += 1;
+            }
+            const n = @min(part.len, vbuf.len - vlen);
+            @memcpy(vbuf[vlen..][0..n], part[0..n]);
+            vlen += n;
+        }
+        cfg.set(full_key, vbuf[0..vlen]) catch |err| {
+            g_con.printFmt("svc config set failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        g_con.printFmt("{s} = {s}\n", .{ full_key, vbuf[0..vlen] });
+    } else if (std.mem.eql(u8, sub, "get") and args.len >= 3) {
+        const full_key = std.fmt.bufPrint(&kbuf, "{s}.{s}", .{ svc_name, args[2] }) catch return;
+        var vbuf: [512]u8 = undefined;
+        if (cfg.get(full_key, &vbuf) catch null) |v| {
+            g_con.printFmt("{s} = {s}\n", .{ full_key, v });
+        } else {
+            g_con.printFmt("{s}: (not set)\n", .{full_key});
+        }
+    } else if (std.mem.eql(u8, sub, "del") and args.len >= 3) {
+        const full_key = std.fmt.bufPrint(&kbuf, "{s}.{s}", .{ svc_name, args[2] }) catch return;
+        const deleted = cfg.delete(full_key) catch |err| {
+            g_con.printFmt("svc config del failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        g_con.printFmt("{s}: {s}\n", .{ full_key, if (deleted) "deleted" else "not found" });
+    } else if (std.mem.eql(u8, sub, "list")) {
+        const pfx = std.fmt.bufPrint(&kbuf, "{s}.", .{svc_name}) catch return;
+        var lbuf: [2048]u8 = undefined;
+        const kl = cfg.list(pfx, &lbuf) catch |err| {
+            g_con.printFmt("svc config list failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        if (kl.count == 0) {
+            g_con.printFmt("(no config keys for '{s}')\n", .{svc_name});
+            return;
+        }
+        var it = kl.iterator();
+        while (it.next()) |k| {
+            var vbuf: [256]u8 = undefined;
+            const v = (cfg.get(k, &vbuf) catch null) orelse "";
+            g_con.printFmt("  {s} = {s}\n", .{ k[pfx.len..], v });
+        }
+    } else {
+        g_con.write("usage: svc config <service> set <key> <val...> | get <key> | del <key> | list\n") catch {};
+    }
+}
+
+fn svcProviders() void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    var out_buf: [4096]u8 = undefined;
+    const table = proc.providers(&out_buf) catch |err| {
+        g_con.printFmt("svc providers failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(table) catch {};
+}
+
+fn svcSetDefault(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: svc set-default <proto> <target_uri>\n") catch {};
+        return;
+    }
+    const iface = wire.InterfaceId.fromName(args[0]) orelse {
+        g_con.printFmt("error: unknown protocol '{s}'\n", .{args[0]});
+        return;
+    };
+    proc.setDefault(iface, args[1]) catch |err| {
+        g_con.printFmt("svc set-default failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("default {s}://default -> {s}\n", .{ args[0], args[1] });
+}
+
+fn svcVolume(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2 or !std.mem.eql(u8, args[0], "create")) {
+        g_con.write("usage: svc volume create <name>\n") catch {};
+        return;
+    }
+    proc.createVolume(args[1]) catch |err| {
+        g_con.printFmt("svc volume create failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.printFmt("created volume ufsi://{s}\n", .{args[1]});
+}
+
 fn svcStart(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
@@ -614,7 +932,30 @@ fn svcStart(args: [][]const u8) void {
     const name = args[0];
     const background_flag = args.len >= 2 and std.mem.eql(u8, args[1], "&");
 
-    // 1. Check for a declarative unit definition in UCI (`svc.<name>.module`)
+    // 0. Check kernel manifest-registered services first (`svc register`)
+    if (proc.startUnit(name)) |sid| {
+        var ibuf: [1024]u8 = undefined;
+        const info = proc.info(sid, &ibuf) catch null;
+        if (background_flag or (info != null and info.?.kind == .daemon)) {
+            g_con.printFmt("[started service={s} sid={d} kind={s}]\n", .{
+                name,
+                sid,
+                if (info) |inf| @tagName(inf.kind) else "daemon",
+            });
+        } else {
+            waitAndReport(proc, sid);
+        }
+        return;
+    } else |err| {
+        if (err != error.NotFound) {
+            g_con.printFmt("svc start failed for '{s}': {s} (check 'svc inspect {s}' for unbound required ports)\n", .{
+                name, @errorName(err), name,
+            });
+            return;
+        }
+    }
+
+    // 1. Check for a legacy declarative unit definition in UCI (`svc.<name>.module`)
     if (g_uci) |cfg| {
         var kbuf: [128]u8 = undefined;
         var mod_buf: [upi.max_module_len]u8 = undefined;

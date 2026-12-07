@@ -36,7 +36,9 @@ pub const version: u16 = 1;
 
 pub const max_name_len = 64;
 pub const max_module_len = 255;
-pub const max_grants: u8 = 8;
+pub const max_port_len = 32;
+pub const max_target_len = 128;
+pub const max_grants: u8 = 16;
 pub const max_logs_chunk: u32 = 16 * 1024;
 
 pub const ServiceId = u64;
@@ -76,6 +78,14 @@ pub const Opcode = enum(u16) {
     stop = 5,
     logs = 6,
     restart = 7,
+    register = 8,
+    inspect = 9,
+    bind = 10,
+    unbind = 11,
+    providers = 12,
+    create_volume = 13,
+    set_default = 14,
+    start_unit = 15,
 };
 
 pub const CapGrant = struct {
@@ -83,6 +93,28 @@ pub const CapGrant = struct {
     interface_version: u16 = 1,
     rights: auth.Rights = auth.Rights.read_write,
     scope: []const u8 = "*",
+    /// Guest-visible named port (e.g. `"default"`, `"logs"`, `"web-api"`).
+    port: []const u8 = "default",
+    /// Target provider URI (e.g. `"ufsi://logs"`, `"ufsi://my-fs/output"`). Empty means `<proto>://default`.
+    target: []const u8 = "",
+};
+
+pub const RegisterRequest = struct {
+    /// 0 = auto (from manifest), 1 = oneshot, 2 = daemon
+    kind_hint: u8 = 0,
+    /// 0 = auto (from manifest), 1 = never, 2 = on_failure, 3 = always
+    restart_hint: u8 = 0,
+    name: []const u8,
+    module_path: []const u8,
+};
+
+pub const BindRequest = struct {
+    service_name: []const u8,
+    port_name: []const u8,
+    target_uri: []const u8,
+    scope: []const u8 = "*",
+    /// 0 = derive from manifest & provider capabilities; nonzero = explicit override (capped by manifest/provider).
+    rights_override: u16 = 0,
 };
 
 pub const SpawnRequest = struct {
@@ -165,6 +197,14 @@ pub const Request = union(Opcode) {
     stop: struct { id: ServiceId },
     logs: struct { id: ServiceId, offset: u32 = 0, max_len: u32 = 4096 },
     restart: struct { id: ServiceId },
+    register: RegisterRequest,
+    inspect: struct { target: []const u8 },
+    bind: BindRequest,
+    unbind: struct { service_name: []const u8, port_name: []const u8 },
+    providers: void,
+    create_volume: struct { name: []const u8 },
+    set_default: struct { interface: wire.InterfaceId, target_uri: []const u8 },
+    start_unit: struct { name: []const u8 },
 };
 
 pub const DecodedRequest = union(Opcode) {
@@ -175,6 +215,14 @@ pub const DecodedRequest = union(Opcode) {
     stop: struct { id: ServiceId },
     logs: struct { id: ServiceId, offset: u32, max_len: u32 },
     restart: struct { id: ServiceId },
+    register: RegisterRequest,
+    inspect: struct { target: []const u8 },
+    bind: BindRequest,
+    unbind: struct { service_name: []const u8, port_name: []const u8 },
+    providers: void,
+    create_volume: struct { name: []const u8 },
+    set_default: struct { interface: wire.InterfaceId, target_uri: []const u8 },
+    start_unit: struct { name: []const u8 },
 };
 
 pub const Result = union(Opcode) {
@@ -185,6 +233,14 @@ pub const Result = union(Opcode) {
     stop: void,
     logs: LogsResult,
     restart: void,
+    register: []const u8,
+    inspect: []const u8,
+    bind: []const u8,
+    unbind: void,
+    providers: []const u8,
+    create_volume: void,
+    set_default: void,
+    start_unit: ServiceId,
 };
 
 pub const DecodeError = error{
@@ -219,6 +275,10 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
                 try e.int(u16, @bitCast(g.rights));
                 try e.int(u8, @intCast(g.scope.len));
                 try e.bytes(g.scope);
+                try e.int(u8, @intCast(g.port.len));
+                try e.bytes(g.port);
+                try e.int(u8, @intCast(g.target.len));
+                try e.bytes(g.target);
             }
         },
         .list => {},
@@ -231,6 +291,49 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u32, r.max_len);
         },
         .restart => |r| try e.int(u64, r.id),
+        .register => |r| {
+            try e.int(u8, r.kind_hint);
+            try e.int(u8, r.restart_hint);
+            try e.int(u16, @intCast(r.name.len));
+            try e.bytes(r.name);
+            try e.int(u16, @intCast(r.module_path.len));
+            try e.bytes(r.module_path);
+        },
+        .inspect => |r| {
+            try e.int(u16, @intCast(r.target.len));
+            try e.bytes(r.target);
+        },
+        .bind => |r| {
+            try e.int(u16, @intCast(r.service_name.len));
+            try e.bytes(r.service_name);
+            try e.int(u8, @intCast(r.port_name.len));
+            try e.bytes(r.port_name);
+            try e.int(u16, @intCast(r.target_uri.len));
+            try e.bytes(r.target_uri);
+            try e.int(u8, @intCast(r.scope.len));
+            try e.bytes(r.scope);
+            try e.int(u16, r.rights_override);
+        },
+        .unbind => |r| {
+            try e.int(u16, @intCast(r.service_name.len));
+            try e.bytes(r.service_name);
+            try e.int(u8, @intCast(r.port_name.len));
+            try e.bytes(r.port_name);
+        },
+        .providers => {},
+        .create_volume => |r| {
+            try e.int(u16, @intCast(r.name.len));
+            try e.bytes(r.name);
+        },
+        .set_default => |r| {
+            try e.int(u16, @intFromEnum(r.interface));
+            try e.int(u16, @intCast(r.target_uri.len));
+            try e.bytes(r.target_uri);
+        },
+        .start_unit => |r| {
+            try e.int(u16, @intCast(r.name.len));
+            try e.bytes(r.name);
+        },
     }
     return e.written();
 }
@@ -269,11 +372,19 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!DecodedReques
                 const slen = try d.int(u8);
                 const sc = try d.take(slen);
                 if (!auth.validScope(sc)) return error.InvalidArgument;
+                const plen = try d.int(u8);
+                const port = try d.take(plen);
+                if (port.len == 0 or port.len > max_port_len) return error.InvalidArgument;
+                const tlen = try d.int(u8);
+                const tgt = try d.take(tlen);
+                if (tgt.len > max_target_len) return error.InvalidArgument;
                 sp.grants_buf[i] = .{
                     .interface = iface,
                     .interface_version = ver,
                     .rights = rights,
                     .scope = sc,
+                    .port = port,
+                    .target = tgt,
                 };
             }
             break :blk .{ .spawn = sp };
@@ -306,6 +417,79 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!DecodedReques
             const id = try d.int(u64);
             if (id == 0) return error.InvalidArgument;
             break :blk .{ .restart = .{ .id = id } };
+        },
+        .register => blk: {
+            const kind_hint = try d.int(u8);
+            const restart_hint = try d.int(u8);
+            const nlen = try d.int(u16);
+            const name = try d.take(nlen);
+            if (!auth.validSubject(name)) return error.InvalidArgument;
+            const mlen = try d.int(u16);
+            const mod_path = try d.take(mlen);
+            if (mod_path.len == 0 or mod_path.len > max_module_len) return error.InvalidArgument;
+            break :blk .{ .register = .{
+                .kind_hint = kind_hint,
+                .restart_hint = restart_hint,
+                .name = name,
+                .module_path = mod_path,
+            } };
+        },
+        .inspect => blk: {
+            const tlen = try d.int(u16);
+            const target = try d.take(tlen);
+            if (target.len == 0 or target.len > max_module_len) return error.InvalidArgument;
+            break :blk .{ .inspect = .{ .target = target } };
+        },
+        .bind => blk: {
+            const slen = try d.int(u16);
+            const sname = try d.take(slen);
+            if (!auth.validSubject(sname)) return error.InvalidArgument;
+            const plen = try d.int(u8);
+            const pname = try d.take(plen);
+            if (pname.len == 0 or pname.len > max_port_len) return error.InvalidArgument;
+            const tlen = try d.int(u16);
+            const turi = try d.take(tlen);
+            if (turi.len == 0 or turi.len > max_target_len) return error.InvalidArgument;
+            const sclen = try d.int(u8);
+            const sc = try d.take(sclen);
+            if (!auth.validScope(sc)) return error.InvalidArgument;
+            const rights_ovr = try d.int(u16);
+            break :blk .{ .bind = .{
+                .service_name = sname,
+                .port_name = pname,
+                .target_uri = turi,
+                .scope = sc,
+                .rights_override = rights_ovr,
+            } };
+        },
+        .unbind => blk: {
+            const slen = try d.int(u16);
+            const sname = try d.take(slen);
+            if (!auth.validSubject(sname)) return error.InvalidArgument;
+            const plen = try d.int(u8);
+            const pname = try d.take(plen);
+            if (pname.len == 0 or pname.len > max_port_len) return error.InvalidArgument;
+            break :blk .{ .unbind = .{ .service_name = sname, .port_name = pname } };
+        },
+        .providers => .providers,
+        .create_volume => blk: {
+            const nlen = try d.int(u16);
+            const name = try d.take(nlen);
+            if (!auth.validSubject(name)) return error.InvalidArgument;
+            break :blk .{ .create_volume = .{ .name = name } };
+        },
+        .set_default => blk: {
+            const iface: wire.InterfaceId = @enumFromInt(try d.int(u16));
+            const tlen = try d.int(u16);
+            const turi = try d.take(tlen);
+            if (turi.len == 0 or turi.len > max_target_len) return error.InvalidArgument;
+            break :blk .{ .set_default = .{ .interface = iface, .target_uri = turi } };
+        },
+        .start_unit => blk: {
+            const nlen = try d.int(u16);
+            const name = try d.take(nlen);
+            if (!auth.validSubject(name)) return error.InvalidArgument;
+            break :blk .{ .start_unit = .{ .name = name } };
         },
     };
     try d.finish();
@@ -379,6 +563,26 @@ pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
             try e.bytes(lg.data);
         },
         .restart => {},
+        .register => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
+        .inspect => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
+        .bind => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
+        .unbind => {},
+        .providers => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
+        .create_volume => {},
+        .set_default => {},
+        .start_unit => |id| try e.int(u64, id),
     }
     return e.written();
 }
@@ -418,6 +622,30 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
             break :blk .{ .logs = .{ .total_len = total_len, .data = data } };
         },
         .restart => .restart,
+        .register => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .register = try d.take(n) };
+        },
+        .inspect => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .inspect = try d.take(n) };
+        },
+        .bind => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .bind = try d.take(n) };
+        },
+        .unbind => .unbind,
+        .providers => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .providers = try d.take(n) };
+        },
+        .create_volume => .create_volume,
+        .set_default => .set_default,
+        .start_unit => .{ .start_unit = try d.int(u64) },
     };
     try d.finish();
     return res;

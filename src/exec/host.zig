@@ -70,6 +70,7 @@ pub const PollState = enum(i32) {
 pub const HostFn = enum(u8) {
     cap_count,
     cap_info,
+    cap_port,
     submit,
     poll,
     wait,
@@ -81,6 +82,7 @@ pub const HostFn = enum(u8) {
         return switch (f) {
             .cap_count => "cap_count",
             .cap_info => "cap_info",
+            .cap_port => "cap_port",
             .submit => "submit",
             .poll => "poll",
             .wait => "wait",
@@ -94,6 +96,7 @@ pub const HostFn = enum(u8) {
         const all = [_]HostFn{
             .cap_count,
             .cap_info,
+            .cap_port,
             .submit,
             .poll,
             .wait,
@@ -280,6 +283,8 @@ pub const Capability = struct {
     interface: wire.InterfaceId,
     interface_version: u16,
     target: CapTarget,
+    /// Guest-visible named port (e.g. `"default"`, `"logs"`, `"web-api"`, `"output"`).
+    port: []const u8 = "default",
 };
 
 pub const LogSink = struct {
@@ -350,6 +355,17 @@ pub const Host = struct {
         std.mem.writeInt(u16, out[2..4], cap.interface_version, .little);
         std.mem.writeInt(u32, out[4..8], 0, .little);
         return @intFromEnum(AbiStatus.ok);
+    }
+
+    /// `cellaris.cap_port(cap_id: i32, out_ptr: i32, out_cap: i32) -> i32`
+    /// Writes the capability's UTF-8 port name (e.g. `"default"`, `"logs"`, `"output"`)
+    /// into guest memory and returns its byte length, or negative `AbiStatus` on error.
+    pub fn capPort(self: *Host, guest_mem: []u8, cap_id: i32, out_ptr: i32, out_cap: i32) i32 {
+        const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
+        const out = sliceGuest(guest_mem, out_ptr, out_cap) orelse return @intFromEnum(AbiStatus.invalid_memory);
+        if (cap.port.len > out.len) return @intFromEnum(AbiStatus.buffer_too_small);
+        @memcpy(out[0..cap.port.len], cap.port);
+        return @intCast(cap.port.len);
     }
 
     /// `cellaris.submit(cap_id: i32, opcode: i32, req_ptr: i32, req_len: i32, out_op_id_ptr: i32) -> i32`

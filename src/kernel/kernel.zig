@@ -31,6 +31,8 @@ const uni = @import("../protocols/uni/v1.zig");
 const uci = @import("../protocols/uci/v1.zig");
 const upi = @import("../protocols/upi/v1.zig");
 const uconi = @import("../protocols/uconi/v1.zig");
+const usvc = @import("../protocols/usvc/v1.zig");
+const manifest_mod = @import("../protocols/core/manifest.zig");
 const ramfs = @import("../services/ramfs/ramfs.zig");
 const kvconfig = @import("../services/kvconfig/kvconfig.zig");
 const netd = if (pal.has_host_net) @import("../services/netd/netd.zig") else struct {};
@@ -40,6 +42,7 @@ const scheduler = @import("../exec/scheduler.zig");
 const wasm_mod = @import("../exec/wasm/module.zig");
 const wasm_vm = @import("../exec/wasm/vm.zig");
 const quota_mod = @import("quota.zig");
+const channel_mod = @import("channel.zig");
 
 pub const KernelOptions = struct {
     /// Master HMAC secret for internal kernel capability minting.
@@ -73,6 +76,8 @@ const OwnedGrant = struct {
     interface_version: u16,
     rights: auth.Rights,
     scope: []u8,
+    port: []u8,
+    target: []u8,
 };
 
 const LocalFsCtx = struct {
@@ -85,6 +90,11 @@ const LocalFsCtx = struct {
     }
 };
 
+const FsBinding = struct {
+    ctx: LocalFsCtx,
+    ep: exec_host.LocalEndpoint,
+};
+
 const LocalKvCtx = struct {
     store: *kvconfig.KvConfig,
     session: kvconfig.SessionState = undefined,
@@ -95,8 +105,84 @@ const LocalKvCtx = struct {
     }
 };
 
+const KvBinding = struct {
+    ctx: LocalKvCtx,
+    ep: exec_host.LocalEndpoint,
+};
+
+const ProviderTarget = union(enum) {
+    builtin_ramfs: *ramfs.RamFs,
+    builtin_kv: void,
+    builtin_net: void,
+    builtin_upi: void,
+    builtin_uconi: void,
+    wasm_channel: *channel_mod.ProviderChannel,
+};
+
+const ProviderEntry = struct {
+    interface: wire.InterfaceId,
+    interface_version: u16,
+    provider_name: []u8,
+    port_name: []u8,
+    rights: auth.Rights,
+    target: ProviderTarget,
+
+    fn deinit(self: *ProviderEntry, gpa: std.mem.Allocator) void {
+        if (self.target == .wasm_channel) {
+            self.target.wasm_channel.deinit();
+        }
+        gpa.free(self.provider_name);
+        gpa.free(self.port_name);
+        gpa.destroy(self);
+    }
+};
+
+const PortBinding = struct {
+    port_name: []u8,
+    target_uri: []u8,
+    scope: []u8,
+    rights_override: ?auth.Rights = null,
+
+    fn deinit(self: *PortBinding, gpa: std.mem.Allocator) void {
+        gpa.free(self.port_name);
+        gpa.free(self.target_uri);
+        gpa.free(self.scope);
+    }
+};
+
+const RegisteredService = struct {
+    name: []u8,
+    module_path: []u8,
+    kind: upi.ServiceKind,
+    restart_policy: upi.RestartPolicy,
+    manifest: ?manifest_mod.Manifest = null,
+    bindings: std.ArrayListUnmanaged(PortBinding) = .empty,
+
+    fn deinit(self: *RegisteredService, gpa: std.mem.Allocator) void {
+        for (self.bindings.items) |*b| b.deinit(gpa);
+        self.bindings.deinit(gpa);
+        gpa.free(self.name);
+        gpa.free(self.module_path);
+        gpa.destroy(self);
+    }
+
+    fn findBinding(self: *RegisteredService, port_name: []const u8) ?*PortBinding {
+        for (self.bindings.items) |*b| {
+            if (std.mem.eql(u8, b.port_name, port_name)) return b;
+        }
+        return null;
+    }
+
+    fn findBindingConst(self: *const RegisteredService, port_name: []const u8) ?*const PortBinding {
+        for (self.bindings.items) |*b| {
+            if (std.mem.eql(u8, b.port_name, port_name)) return b;
+        }
+        return null;
+    }
+};
+
 /// Live execution state for a single running Wasm service attempt.
-/// Heap-allocated so internal pointers (`&quota`, `&host_env`, `&fs_ctx`, `&mod`, `&inst`) stay stable.
+/// Heap-allocated so internal pointers (`&quota`, `&host_env`, bindings, `&mod`, `&inst`) stay stable.
 const ServiceRuntime = struct {
     quota: quota_mod.QuotaAllocator,
     has_mod: bool = false,
@@ -104,11 +190,11 @@ const ServiceRuntime = struct {
     has_host: bool = false,
     host_env: exec_host.Host = undefined,
 
-    fs_ctx: ?LocalFsCtx = null,
-    fs_ep: ?exec_host.LocalEndpoint = null,
-    kv_ctx: ?LocalKvCtx = null,
-    kv_ep: ?exec_host.LocalEndpoint = null,
-    net_srv: if (pal.has_host_net) ?*netd.NetService else void = if (pal.has_host_net) null else {},
+    fs_bindings: std.ArrayListUnmanaged(*FsBinding) = .empty,
+    kv_bindings: std.ArrayListUnmanaged(*KvBinding) = .empty,
+    net_bindings: if (pal.has_host_net) std.ArrayListUnmanaged(*netd.NetService) else void = if (pal.has_host_net) .empty else {},
+    consumer_sessions: std.ArrayListUnmanaged(*channel_mod.ConsumerSession) = .empty,
+    provided_channels: std.ArrayListUnmanaged(*channel_mod.ProviderChannel) = .empty,
     upi_sess: ?*UpiSession = null,
     con_sess: ?*uconi_srv.ConsoleSession = null,
 
@@ -117,17 +203,32 @@ const ServiceRuntime = struct {
     sched: ?*scheduler.Scheduler = null,
 
     fn deinit(rt: *ServiceRuntime, kern: *Kernel) void {
+        // Deactivate any provided IPC channels first so waiting consumers fail cleanly.
+        for (rt.provided_channels.items) |ch| ch.deactivate();
+        rt.provided_channels.deinit(kern.gpa);
+
         if (rt.sched) |s| s.deinit();
         if (rt.has_inst) rt.inst.deinit();
         if (rt.con_sess) |cs| cs.deinit();
         if (rt.upi_sess) |us| us.deinit();
+        for (rt.consumer_sessions.items) |cs| cs.deinit();
+        rt.consumer_sessions.deinit(kern.gpa);
         if (comptime pal.has_host_net) {
-            if (rt.net_srv) |ns| ns.deinit();
+            for (rt.net_bindings.items) |ns| ns.deinit();
+            rt.net_bindings.deinit(kern.gpa);
         }
-        if (rt.kv_ep) |*ep| ep.deinit();
-        if (rt.kv_ctx) |*c| kern.kv.deinitSession(&c.session);
-        if (rt.fs_ep) |*ep| ep.deinit();
-        if (rt.fs_ctx) |*c| kern.fs.deinitSession(&c.session);
+        for (rt.kv_bindings.items) |kb| {
+            kb.ep.deinit();
+            kern.kv.deinitSession(&kb.ctx.session);
+            kern.gpa.destroy(kb);
+        }
+        rt.kv_bindings.deinit(kern.gpa);
+        for (rt.fs_bindings.items) |fb| {
+            fb.ep.deinit();
+            fb.ctx.fs.deinitSession(&fb.ctx.session);
+            kern.gpa.destroy(fb);
+        }
+        rt.fs_bindings.deinit(kern.gpa);
         if (rt.has_host) rt.host_env.deinit();
         if (rt.has_mod) rt.mod.deinit();
         kern.gpa.destroy(rt);
@@ -167,7 +268,11 @@ pub const ServiceRecord = struct {
         }
         self.gpa.free(self.name);
         self.gpa.free(self.module_path);
-        for (self.grants) |g| self.gpa.free(g.scope);
+        for (self.grants) |g| {
+            self.gpa.free(g.scope);
+            self.gpa.free(g.port);
+            self.gpa.free(g.target);
+        }
         self.gpa.free(self.grants);
         self.log_buf.deinit(self.gpa);
         self.gpa.destroy(self);
@@ -478,8 +583,127 @@ pub const UpiSession = struct {
                 };
                 self.completeOpLocked(slot, &.{});
             },
+            .register => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.registerService(r, &txt_buf) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .register = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
+            .inspect => |r| {
+                if (!self.principal.hasRight(.read) and !self.principal.hasRight(.list)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.formatInspect(r.target, &txt_buf) catch |err| {
+                    self.failOpLocked(slot, if (err == error.NotFound) .not_found else .invalid_argument);
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .inspect = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
+            .bind => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [1024]u8 = undefined;
+                const summary = self.kernel.bindPort(r, &txt_buf) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .bind = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
+            .unbind => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                self.kernel.unbindPort(r.service_name, r.port_name) catch |err| {
+                    self.failOpLocked(slot, if (err == error.NotFound) .not_found else .invalid_argument);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, &.{});
+            },
+            .providers => {
+                if (!self.principal.hasRight(.list) and !self.principal.hasRight(.read)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.formatProviders(&txt_buf) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .providers = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
+            .create_volume => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                _ = self.kernel.createVolume(r.name) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                self.completeOpLocked(slot, &.{});
+            },
+            .set_default => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                self.kernel.setDefaultProvider(r.interface, r.target_uri) catch |err| {
+                    self.failOpLocked(slot, if (err == error.NotFound) .not_found else .invalid_argument);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, &.{});
+            },
+            .start_unit => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                const sid = self.kernel.startRegisteredService(r.name) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                var enc_buf: [16]u8 = undefined;
+                const enc = upi.encodeResult(.{ .start_unit = sid }, &enc_buf) catch unreachable;
+                self.completeOpLocked(slot, enc);
+            },
         }
         return op_id;
+    }
+
+    fn mapRegErr(err: anyerror) wire.ErrorCode {
+        return switch (err) {
+            error.NotFound => .not_found,
+            error.PermissionDenied, error.IncompatibleCapabilities => .permission_denied,
+            error.OutOfMemory, error.ResourceExhausted => .resource_exhausted,
+            else => .invalid_argument,
+        };
     }
 };
 
@@ -494,10 +718,19 @@ pub const Kernel = struct {
     // Built-in kernel system services
     fs: ramfs.RamFs,
     kv: kvconfig.KvConfig,
+    /// Additional named isolated RamFs volumes (`ufsi://<volume_name>`).
+    volumes: std.StringHashMapUnmanaged(*ramfs.RamFs) = .empty,
 
     mutex: pal.Mutex = .init,
     step_mutex: pal.Mutex = .init,
     services: std.ArrayListUnmanaged(*ServiceRecord) = .empty,
+    /// Registered manifest-driven service units and their port bindings.
+    registered: std.ArrayListUnmanaged(*RegisteredService) = .empty,
+    /// Unified service provider registry (`<proto>://<provider>[/<port>]`).
+    providers: std.ArrayListUnmanaged(*ProviderEntry) = .empty,
+    /// Default provider per `InterfaceId` (indexed 0..8, used for `<proto>://default`).
+    default_providers: [9]?*ProviderEntry = @splat(null),
+
     next_service_id: upi.ServiceId = 1,
     next_token_id: std.atomic.Value(u64) = .init(1),
     shutting_down: std.atomic.Value(bool) = .init(false),
@@ -529,6 +762,15 @@ pub const Kernel = struct {
         try k.registerKernelBuiltin("kernel.uni", if (pal.has_host_net) "builtin://netd" else "builtin://netd-disabled");
         try k.registerKernelBuiltin("kernel.upi", "builtin://kernel");
         try k.registerKernelBuiltin("kernel.uconi", "builtin://console");
+
+        // Register built-in kernel providers as defaults (`<proto>://default` -> kernel)
+        try k.addProvider(.ufsi, ufsi.version, "kernel", "default", auth.Rights.all, .{ .builtin_ramfs = &k.fs }, true);
+        try k.addProvider(.uci, uci.version, "kernel", "default", auth.Rights.all, .builtin_kv, true);
+        if (comptime pal.has_host_net) {
+            try k.addProvider(.uni, uni.version, "kernel", "default", auth.Rights.all, .builtin_net, true);
+        }
+        try k.addProvider(.upi, upi.version, "kernel", "default", auth.Rights.all, .builtin_upi, true);
+        try k.addProvider(.uconi, uconi.version, "kernel", "default", auth.Rights.all, .builtin_uconi, true);
         return k;
     }
 
@@ -556,6 +798,17 @@ pub const Kernel = struct {
         self.shutdown();
         for (self.services.items) |rec| rec.deinit(self);
         self.services.deinit(self.gpa);
+        for (self.registered.items) |reg| reg.deinit(self.gpa);
+        self.registered.deinit(self.gpa);
+        for (self.providers.items) |p| p.deinit(self.gpa);
+        self.providers.deinit(self.gpa);
+        var vit = self.volumes.iterator();
+        while (vit.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            kv.value_ptr.*.deinit();
+            self.gpa.destroy(kv.value_ptr.*);
+        }
+        self.volumes.deinit(self.gpa);
         self.fs.deinit();
         self.kv.deinit();
         self.gpa.destroy(self);
@@ -705,15 +958,27 @@ pub const Kernel = struct {
         const grants = try self.gpa.alloc(OwnedGrant, req.grants.len);
         var filled: usize = 0;
         errdefer {
-            for (grants[0..filled]) |g| self.gpa.free(g.scope);
+            for (grants[0..filled]) |g| {
+                self.gpa.free(g.scope);
+                self.gpa.free(g.port);
+                self.gpa.free(g.target);
+            }
             self.gpa.free(grants);
         }
         for (req.grants, 0..) |g, i| {
+            const scope_copy = try self.gpa.dupe(u8, g.scope);
+            errdefer self.gpa.free(scope_copy);
+            const port_src = if (g.port.len > 0) g.port else manifest_mod.default_port_name;
+            const port_copy = try self.gpa.dupe(u8, port_src);
+            errdefer self.gpa.free(port_copy);
+            const target_copy = try self.gpa.dupe(u8, g.target);
             grants[i] = .{
                 .interface = g.interface,
                 .interface_version = g.interface_version,
                 .rights = g.rights,
-                .scope = try self.gpa.dupe(u8, g.scope),
+                .scope = scope_copy,
+                .port = port_copy,
+                .target = target_copy,
             };
             filled += 1;
         }
@@ -807,6 +1072,13 @@ pub const Kernel = struct {
 
         var started: u32 = 0;
         for (names.items) |unit_name| {
+            // If registered via `svc register`, use manifest + port binding launcher.
+            if (self.findRegistered(unit_name) != null) {
+                _ = self.startRegisteredService(unit_name) catch continue;
+                started += 1;
+                continue;
+            }
+
             var kbuf: [128]u8 = undefined;
             var mod_buf: [upi.max_module_len]u8 = undefined;
             var kind_buf: [32]u8 = undefined;
@@ -1105,6 +1377,642 @@ pub const Kernel = struct {
     }
 
     // -------------------------------------------------------------------------
+    // Multi-Instance Provider Registry, Named Volumes & Manifest Registration
+    // -------------------------------------------------------------------------
+
+    fn addProvider(
+        self: *Kernel,
+        interface: wire.InterfaceId,
+        interface_version: u16,
+        provider_name: []const u8,
+        port_name: []const u8,
+        rights: auth.Rights,
+        target: ProviderTarget,
+        make_default: bool,
+    ) !void {
+        const entry = try self.gpa.create(ProviderEntry);
+        errdefer self.gpa.destroy(entry);
+        const pname = try self.gpa.dupe(u8, provider_name);
+        errdefer self.gpa.free(pname);
+        const port = try self.gpa.dupe(u8, port_name);
+        errdefer self.gpa.free(port);
+
+        entry.* = .{
+            .interface = interface,
+            .interface_version = interface_version,
+            .provider_name = pname,
+            .port_name = port,
+            .rights = rights,
+            .target = target,
+        };
+        try self.providers.append(self.gpa, entry);
+        const idx = @intFromEnum(interface);
+        if (make_default and idx < self.default_providers.len) {
+            self.default_providers[idx] = entry;
+        }
+    }
+
+    /// Creates a new isolated in-kernel `RamFs` instance registered as `ufsi://<name>`.
+    pub fn createVolume(self: *Kernel, name: []const u8) !*ramfs.RamFs {
+        if (!auth.validSubject(name) or std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "kernel")) {
+            return error.InvalidArgument;
+        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.volumes.get(name)) |existing| return existing;
+
+        const vol = try self.gpa.create(ramfs.RamFs);
+        errdefer self.gpa.destroy(vol);
+        vol.* = ramfs.RamFs.initFreestanding(self.gpa, .{});
+        errdefer vol.deinit();
+
+        const key = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(key);
+        try self.volumes.put(self.gpa, key, vol);
+
+        try self.addProvider(.ufsi, ufsi.version, name, "default", auth.Rights.all, .{ .builtin_ramfs = vol }, false);
+        return vol;
+    }
+
+    pub fn getVolume(self: *Kernel, name: []const u8) ?*ramfs.RamFs {
+        if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "kernel")) return &self.fs;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.volumes.get(name);
+    }
+
+    fn resolveProviderLocked(self: *const Kernel, iface: wire.InterfaceId, target_uri: []const u8) ?*ProviderEntry {
+        const idx = @intFromEnum(iface);
+        if (target_uri.len == 0) {
+            return if (idx < self.default_providers.len) self.default_providers[idx] else null;
+        }
+        const parsed = manifest_mod.parseTargetUri(target_uri) orelse return null;
+        if (parsed.interface != iface) return null;
+        if (std.mem.eql(u8, parsed.provider, manifest_mod.default_port_name) and parsed.port.len == 0) {
+            return if (idx < self.default_providers.len) self.default_providers[idx] else null;
+        }
+
+        // Exact provider + port match (or provider + "default" when port omitted)
+        var sole_match: ?*ProviderEntry = null;
+        var match_count: usize = 0;
+        for (self.providers.items) |p| {
+            if (p.interface != iface) continue;
+            if (!std.mem.eql(u8, p.provider_name, parsed.provider)) continue;
+            if (parsed.port.len > 0) {
+                if (std.mem.eql(u8, p.port_name, parsed.port)) return p;
+            } else {
+                if (std.mem.eql(u8, p.port_name, manifest_mod.default_port_name)) return p;
+                sole_match = p;
+                match_count += 1;
+            }
+        }
+        if (parsed.port.len == 0 and match_count == 1) return sole_match;
+        return null;
+    }
+
+    fn resolveProvider(self: *Kernel, iface: wire.InterfaceId, target_uri: []const u8) ?*ProviderEntry {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.resolveProviderLocked(iface, target_uri);
+    }
+
+    fn findProviderChannelLocked(self: *const Kernel, provider_name: []const u8, port_name: []const u8) ?*channel_mod.ProviderChannel {
+        for (self.providers.items) |p| {
+            if (p.target != .wasm_channel) continue;
+            if (std.mem.eql(u8, p.provider_name, provider_name) and std.mem.eql(u8, p.port_name, port_name)) {
+                return p.target.wasm_channel;
+            }
+        }
+        return null;
+    }
+
+    pub fn setDefaultProvider(self: *Kernel, iface: wire.InterfaceId, target_uri: []const u8) error{ NotFound, InvalidArgument }!void {
+        const idx = @intFromEnum(iface);
+        if (idx >= self.default_providers.len) return error.InvalidArgument;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.resolveProviderLocked(iface, target_uri) orelse return error.NotFound;
+        self.default_providers[idx] = entry;
+    }
+
+    fn findRegisteredLocked(self: *const Kernel, name: []const u8) ?*RegisteredService {
+        for (self.registered.items) |r| {
+            if (std.mem.eql(u8, r.name, name)) return r;
+        }
+        return null;
+    }
+
+    fn findRegistered(self: *Kernel, name: []const u8) ?*RegisteredService {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.findRegisteredLocked(name);
+    }
+
+    fn removeProvidersForServiceLocked(self: *Kernel, service_name: []const u8) void {
+        var i: usize = 0;
+        while (i < self.providers.items.len) {
+            const p = self.providers.items[i];
+            if (p.target == .wasm_channel and std.mem.eql(u8, p.provider_name, service_name)) {
+                // Reset default pointer if it referenced this provider
+                const idx = @intFromEnum(p.interface);
+                if (idx < self.default_providers.len and self.default_providers[idx] == p) {
+                    self.default_providers[idx] = null;
+                    for (self.providers.items) |cand| {
+                        if (cand != p and cand.interface == p.interface and std.mem.eql(u8, cand.provider_name, "kernel")) {
+                            self.default_providers[idx] = cand;
+                            break;
+                        }
+                    }
+                }
+                _ = self.providers.orderedRemove(i);
+                p.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Registers a service from a `.wasm` binary stored in UFSI, parsing its embedded
+    /// `"cellaris.manifest"` custom section, creating IPC provider ports for `[[provides]]`,
+    /// and auto-binding `default` required dependencies to `<proto>://default`.
+    pub fn registerService(self: *Kernel, req: upi.RegisterRequest, out_summary: []u8) ![]const u8 {
+        if (!auth.validSubject(req.name) or !ufsi.validPath(req.module_path)) {
+            return error.InvalidArgument;
+        }
+        const wasm_bytes = self.readModuleFromFs(req.module_path) catch return error.NotFound;
+        defer self.gpa.free(wasm_bytes);
+
+        const parsed_manifest: ?manifest_mod.Manifest = if (wasm_mod.extractManifestToml(wasm_bytes)) |toml|
+            try manifest_mod.parse(toml)
+        else
+            null;
+
+        const kind: upi.ServiceKind = switch (req.kind_hint) {
+            1 => .oneshot,
+            2 => .daemon,
+            else => if (parsed_manifest) |*m| (if (m.defaultIsDaemon()) .daemon else .oneshot) else .daemon,
+        };
+
+        const restart_policy: upi.RestartPolicy = switch (req.restart_hint) {
+            1 => .never,
+            2 => .on_failure,
+            3 => .always,
+            else => blk: {
+                if (parsed_manifest) |*m| {
+                    switch (m.restart_hint) {
+                        .never => break :blk .never,
+                        .on_failure => break :blk .on_failure,
+                        .always => break :blk .always,
+                        .unspecified => {},
+                    }
+                }
+                break :blk if (kind == .daemon) .on_failure else .never;
+            },
+        };
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // Replace existing registration with the same name cleanly
+        for (self.registered.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing.name, req.name)) {
+                self.removeProvidersForServiceLocked(req.name);
+                _ = self.registered.orderedRemove(idx);
+                existing.deinit(self.gpa);
+                break;
+            }
+        }
+
+        const reg = try self.gpa.create(RegisteredService);
+        errdefer self.gpa.destroy(reg);
+        const name_copy = try self.gpa.dupe(u8, req.name);
+        errdefer self.gpa.free(name_copy);
+        const mod_copy = try self.gpa.dupe(u8, req.module_path);
+        errdefer self.gpa.free(mod_copy);
+
+        reg.* = .{
+            .name = name_copy,
+            .module_path = mod_copy,
+            .kind = kind,
+            .restart_policy = restart_policy,
+            .manifest = parsed_manifest,
+        };
+        errdefer reg.deinit(self.gpa);
+
+        if (parsed_manifest) |*m| {
+            // Register IPC provider channels for every `[[provides]]` port
+            for (m.provides()) |*prov| {
+                const ch = try channel_mod.ProviderChannel.init(
+                    self.gpa,
+                    prov.interface,
+                    prov.interface_version,
+                    prov.rights,
+                );
+                errdefer ch.deinit();
+                try self.addProvider(
+                    prov.interface,
+                    prov.interface_version,
+                    req.name,
+                    prov.port(),
+                    prov.rights,
+                    .{ .wasm_channel = ch },
+                    false,
+                );
+            }
+
+            // Auto-bind required `"default"` ports to `<proto>://default` if a default provider exists.
+            // Explicitly named required ports (e.g. `port = "logs"`) remain unbound until `svc bind`.
+            for (m.depends()) |*dep| {
+                if (!dep.required or !dep.isDefaultPort()) continue;
+                const d_idx = @intFromEnum(dep.interface);
+                if (d_idx < self.default_providers.len and self.default_providers[d_idx] != null) {
+                    var ubuf: [64]u8 = undefined;
+                    const def_uri = std.fmt.bufPrint(&ubuf, "{s}://default", .{dep.interface.name()}) catch continue;
+                    try reg.bindings.append(self.gpa, .{
+                        .port_name = try self.gpa.dupe(u8, dep.port()),
+                        .target_uri = try self.gpa.dupe(u8, def_uri),
+                        .scope = try self.gpa.dupe(u8, "*"),
+                    });
+                }
+            }
+        }
+
+        try self.registered.append(self.gpa, reg);
+
+        // Mirror unit metadata into UCI so `svc units`, `svc enable`, and boot autostart see it.
+        var kbuf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{req.name})) |k| self.kv.seed(k, req.module_path) catch {} else |_| {}
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{req.name})) |k| self.kv.seed(k, @tagName(kind)) catch {} else |_| {}
+        const rst_str: []const u8 = switch (restart_policy) {
+            .never => "never",
+            .on_failure => "on-failure",
+            .always => "always",
+        };
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{req.name})) |k| self.kv.seed(k, rst_str) catch {} else |_| {}
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{req.name})) |k| {
+            var tmp: [16]u8 = undefined;
+            if (self.copyKvDirect(k, &tmp) == null) self.kv.seed(k, "false") catch {};
+        } else |_| {}
+
+        return formatRegisteredSummaryLocked(self, reg, out_summary);
+    }
+
+    pub fn bindPort(self: *Kernel, req: upi.BindRequest, out_summary: []u8) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const reg = self.findRegisteredLocked(req.service_name) orelse return error.NotFound;
+        const parsed_uri = manifest_mod.parseTargetUri(req.target_uri) orelse return error.InvalidArgument;
+        const prov = self.resolveProviderLocked(parsed_uri.interface, req.target_uri) orelse return error.NotFound;
+
+        var effective_rights: auth.Rights = if (req.rights_override != 0)
+            auth.Rights.fromInt(req.rights_override)
+        else
+            prov.rights;
+
+        if (reg.manifest) |*m| {
+            const dep = m.findDepend(req.port_name) orelse return error.NotFound;
+            if (dep.interface != parsed_uri.interface or dep.interface_version != prov.interface_version) {
+                return error.InvalidArgument;
+            }
+            const desired = if (req.rights_override != 0)
+                auth.Rights.intersect(auth.Rights.fromInt(req.rights_override), dep.rights)
+            else
+                dep.rights;
+            if (!prov.rights.satisfies(desired)) {
+                return error.IncompatibleCapabilities;
+            }
+            effective_rights = desired;
+        }
+
+        const scope_str = if (req.scope.len > 0) req.scope else "*";
+
+        if (reg.findBinding(req.port_name)) |existing| {
+            const new_uri = try self.gpa.dupe(u8, req.target_uri);
+            errdefer self.gpa.free(new_uri);
+            const new_scope = try self.gpa.dupe(u8, scope_str);
+            self.gpa.free(existing.target_uri);
+            self.gpa.free(existing.scope);
+            existing.target_uri = new_uri;
+            existing.scope = new_scope;
+            existing.rights_override = if (req.rights_override != 0) effective_rights else null;
+        } else {
+            const pn = try self.gpa.dupe(u8, req.port_name);
+            errdefer self.gpa.free(pn);
+            const tu = try self.gpa.dupe(u8, req.target_uri);
+            errdefer self.gpa.free(tu);
+            const sc = try self.gpa.dupe(u8, scope_str);
+            try reg.bindings.append(self.gpa, .{
+                .port_name = pn,
+                .target_uri = tu,
+                .scope = sc,
+                .rights_override = if (req.rights_override != 0) effective_rights else null,
+            });
+        }
+
+        var rbuf: [16]u8 = undefined;
+        return std.fmt.bufPrint(out_summary, "bound {s}.{s} -> {s} (scope={s}, rights={s})\n", .{
+            req.service_name,
+            req.port_name,
+            req.target_uri,
+            scope_str,
+            effective_rights.formatShort(&rbuf),
+        }) catch out_summary[0..0];
+    }
+
+    pub fn unbindPort(self: *Kernel, service_name: []const u8, port_name: []const u8) error{NotFound}!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const reg = self.findRegisteredLocked(service_name) orelse return error.NotFound;
+        for (reg.bindings.items, 0..) |*b, i| {
+            if (std.mem.eql(u8, b.port_name, port_name)) {
+                b.deinit(self.gpa);
+                _ = reg.bindings.orderedRemove(i);
+                return;
+            }
+        }
+        return error.NotFound;
+    }
+
+    /// Validates all required manifest dependencies of registered service `name`,
+    /// wires all bound ports + `[[provides]]` USVC server ports + scoped UCI config,
+    /// and spawns it into the kernel scheduler.
+    pub fn startRegisteredService(self: *Kernel, name: []const u8) !upi.ServiceId {
+        self.mutex.lock();
+        const reg = self.findRegisteredLocked(name) orelse {
+            self.mutex.unlock();
+            return error.NotFound;
+        };
+
+        var grants_arr: [upi.max_grants]upi.CapGrant = undefined;
+        var g_count: usize = 0;
+        var has_uci_dep = false;
+
+        // Temporary string buffers so slices stay valid after releasing mutex before spawnService.
+        var str_arena_buf: [2048]u8 = undefined;
+        var str_fba = std.heap.FixedBufferAllocator.init(&str_arena_buf);
+        const sa = str_fba.allocator();
+
+        const mod_path = try sa.dupe(u8, reg.module_path);
+        const svc_name = try sa.dupe(u8, reg.name);
+        const kind = reg.kind;
+        const restart_policy = reg.restart_policy;
+
+        if (reg.manifest) |*m| {
+            // 1. Validate & wire every declared dependency
+            for (m.depends()) |*dep| {
+                const binding = reg.findBindingConst(dep.port()) orelse {
+                    if (dep.required) {
+                        self.mutex.unlock();
+                        return error.UnboundDependency;
+                    }
+                    continue;
+                };
+                const prov = self.resolveProviderLocked(dep.interface, binding.target_uri) orelse {
+                    self.mutex.unlock();
+                    return error.NotFound;
+                };
+                const req_rights = if (binding.rights_override) |ov|
+                    auth.Rights.intersect(ov, dep.rights)
+                else
+                    dep.rights;
+                if (!prov.rights.satisfies(req_rights)) {
+                    self.mutex.unlock();
+                    return error.IncompatibleCapabilities;
+                }
+                if (g_count >= upi.max_grants) {
+                    self.mutex.unlock();
+                    return error.ResourceExhausted;
+                }
+                if (dep.interface == .uci) has_uci_dep = true;
+                grants_arr[g_count] = .{
+                    .interface = dep.interface,
+                    .interface_version = dep.interface_version,
+                    .rights = req_rights,
+                    .scope = try sa.dupe(u8, binding.scope),
+                    .port = try sa.dupe(u8, dep.port()),
+                    .target = try sa.dupe(u8, binding.target_uri),
+                };
+                g_count += 1;
+            }
+
+            // 2. Wire every `[[provides]]` port as a USVC v1 server capability
+            for (m.provides()) |*prov| {
+                if (g_count >= upi.max_grants) {
+                    self.mutex.unlock();
+                    return error.ResourceExhausted;
+                }
+                grants_arr[g_count] = .{
+                    .interface = .usvc,
+                    .interface_version = usvc.version,
+                    .rights = prov.rights,
+                    .scope = "*",
+                    .port = try sa.dupe(u8, prov.port()),
+                    .target = try std.fmt.allocPrint(sa, "{s}/{s}", .{ reg.name, prov.port() }),
+                };
+                g_count += 1;
+            }
+        } else {
+            // Manifestless registered service: wire explicit bindings directly
+            for (reg.bindings.items) |*b| {
+                const parsed = manifest_mod.parseTargetUri(b.target_uri) orelse continue;
+                const prov = self.resolveProviderLocked(parsed.interface, b.target_uri) orelse continue;
+                if (g_count >= upi.max_grants) break;
+                if (parsed.interface == .uci) has_uci_dep = true;
+                grants_arr[g_count] = .{
+                    .interface = parsed.interface,
+                    .interface_version = prov.interface_version,
+                    .rights = b.rights_override orelse prov.rights,
+                    .scope = try sa.dupe(u8, b.scope),
+                    .port = try sa.dupe(u8, b.port_name),
+                    .target = try sa.dupe(u8, b.target_uri),
+                };
+                g_count += 1;
+            }
+        }
+
+        // 3. Always expose the service's own UCI config namespace (`<name>.`) on port `"config"`
+        // if no explicit UCI port was already declared.
+        if (!has_uci_dep and g_count < upi.max_grants) {
+            grants_arr[g_count] = .{
+                .interface = .uci,
+                .interface_version = uci.version,
+                .rights = auth.Rights.read_only,
+                .scope = try std.fmt.allocPrint(sa, "{s}.", .{reg.name}),
+                .port = "config",
+                .target = "uci://default",
+            };
+            g_count += 1;
+        }
+
+        self.mutex.unlock();
+
+        return self.spawnService(.{
+            .kind = kind,
+            .restart_policy = restart_policy,
+            .fuel = 0,
+            .name = svc_name,
+            .module_path = mod_path,
+            .grants = grants_arr[0..g_count],
+        });
+    }
+
+    pub fn formatInspect(self: *Kernel, target: []const u8, out: []u8) ![]const u8 {
+        if (target.len > 0 and target[0] == '/') {
+            const wasm_bytes = self.readModuleFromFs(target) catch return error.NotFound;
+            defer self.gpa.free(wasm_bytes);
+            const toml = wasm_mod.extractManifestToml(wasm_bytes) orelse {
+                return std.fmt.bufPrint(out, "module: {s}\n(no embedded cellaris.manifest section)\n", .{target}) catch out[0..0];
+            };
+            const m = manifest_mod.parse(toml) catch |err| {
+                return std.fmt.bufPrint(out, "module: {s}\nmanifest parse error: {s}\n", .{ target, @errorName(err) }) catch out[0..0];
+            };
+            return formatManifestOnly(target, &m, out);
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const reg = self.findRegisteredLocked(target) orelse return error.NotFound;
+        return formatRegisteredSummaryLocked(self, reg, out);
+    }
+
+    fn formatManifestOnly(mod_path: []const u8, m: *const manifest_mod.Manifest, out: []u8) []const u8 {
+        var pos: usize = 0;
+        pos += (std.fmt.bufPrint(out[pos..], "Manifest: {s} ({s})\n", .{ m.id(), mod_path }) catch return out[0..pos]).len;
+        if (m.description().len > 0) {
+            pos += (std.fmt.bufPrint(out[pos..], "  Description: {s}\n", .{m.description()}) catch return out[0..pos]).len;
+        }
+        if (m.provides().len > 0) {
+            pos += (std.fmt.bufPrint(out[pos..], "  Provides:\n", .{}) catch return out[0..pos]).len;
+            for (m.provides()) |*p| {
+                var rbuf: [16]u8 = undefined;
+                pos += (std.fmt.bufPrint(out[pos..], "    - port={s} proto={s}/v{d} rights={s}\n", .{
+                    p.port(), p.interface.name(), p.interface_version, p.rights.formatShort(&rbuf),
+                }) catch return out[0..pos]).len;
+            }
+        }
+        if (m.depends().len > 0) {
+            pos += (std.fmt.bufPrint(out[pos..], "  Depends:\n", .{}) catch return out[0..pos]).len;
+            for (m.depends()) |*d| {
+                var rbuf: [16]u8 = undefined;
+                pos += (std.fmt.bufPrint(out[pos..], "    - [{s}] port={s} proto={s}/v{d} rights={s}\n", .{
+                    if (d.required) "required" else "optional",
+                    d.port(),
+                    d.interface.name(),
+                    d.interface_version,
+                    d.rights.formatShort(&rbuf),
+                }) catch return out[0..pos]).len;
+            }
+        }
+        return out[0..pos];
+    }
+
+    fn formatRegisteredSummaryLocked(self: *const Kernel, reg: *const RegisteredService, out: []u8) []const u8 {
+        var pos: usize = 0;
+        pos += (std.fmt.bufPrint(out[pos..], "Service: {s} ({s}, kind={s}, restart={s})\n", .{
+            reg.name, reg.module_path, @tagName(reg.kind), @tagName(reg.restart_policy),
+        }) catch return out[0..pos]).len;
+
+        if (reg.manifest) |*m| {
+            pos += (std.fmt.bufPrint(out[pos..], "  Manifest ID: {s}", .{m.id()}) catch return out[0..pos]).len;
+            if (m.description().len > 0) {
+                pos += (std.fmt.bufPrint(out[pos..], " — {s}", .{m.description()}) catch return out[0..pos]).len;
+            }
+            pos += (std.fmt.bufPrint(out[pos..], "\n", .{}) catch return out[0..pos]).len;
+
+            if (m.provides().len > 0) {
+                pos += (std.fmt.bufPrint(out[pos..], "  Provides:\n", .{}) catch return out[0..pos]).len;
+                for (m.provides()) |*p| {
+                    var rbuf: [16]u8 = undefined;
+                    const active = if (self.findProviderChannelLocked(reg.name, p.port())) |ch| ch.isActive() else false;
+                    pos += (std.fmt.bufPrint(out[pos..], "    - {s}://{s}/{s} (v{d}, rights={s}, {s})\n", .{
+                        p.interface.name(),
+                        reg.name,
+                        p.port(),
+                        p.interface_version,
+                        p.rights.formatShort(&rbuf),
+                        if (active) "active" else "inactive",
+                    }) catch return out[0..pos]).len;
+                }
+            }
+
+            if (m.depends().len > 0) {
+                pos += (std.fmt.bufPrint(out[pos..], "  Depends:\n", .{}) catch return out[0..pos]).len;
+                for (m.depends()) |*d| {
+                    var rbuf: [16]u8 = undefined;
+                    if (reg.findBindingConst(d.port())) |b| {
+                        pos += (std.fmt.bufPrint(out[pos..], "    - [{s}] {s} ({s}/v{d} {s}) -> {s} (scope={s})\n", .{
+                            if (d.required) "req" else "opt",
+                            d.port(),
+                            d.interface.name(),
+                            d.interface_version,
+                            d.rights.formatShort(&rbuf),
+                            b.target_uri,
+                            b.scope,
+                        }) catch return out[0..pos]).len;
+                    } else {
+                        pos += (std.fmt.bufPrint(out[pos..], "    - [{s}] {s} ({s}/v{d} {s}) -> UNBOUND{s}\n", .{
+                            if (d.required) "req" else "opt",
+                            d.port(),
+                            d.interface.name(),
+                            d.interface_version,
+                            d.rights.formatShort(&rbuf),
+                            if (d.required) " (bind required!)" else "",
+                        }) catch return out[0..pos]).len;
+                    }
+                }
+            }
+        } else {
+            pos += (std.fmt.bufPrint(out[pos..], "  (no embedded manifest; {d} manual bindings)\n", .{reg.bindings.items.len}) catch return out[0..pos]).len;
+            for (reg.bindings.items) |*b| {
+                pos += (std.fmt.bufPrint(out[pos..], "    - {s} -> {s} (scope={s})\n", .{ b.port_name, b.target_uri, b.scope }) catch return out[0..pos]).len;
+            }
+        }
+        return out[0..pos];
+    }
+
+    pub fn formatProviders(self: *Kernel, out: []u8) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var pos: usize = 0;
+        pos += (std.fmt.bufPrint(out[pos..], "URI                          VER  DEF  STATE     RIGHTS  KIND\n", .{}) catch return out[0..pos]).len;
+        for (self.providers.items) |p| {
+            var uri_buf: [96]u8 = undefined;
+            const uri = if (std.mem.eql(u8, p.port_name, "default"))
+                std.fmt.bufPrint(&uri_buf, "{s}://{s}", .{ p.interface.name(), p.provider_name }) catch continue
+            else
+                std.fmt.bufPrint(&uri_buf, "{s}://{s}/{s}", .{ p.interface.name(), p.provider_name, p.port_name }) catch continue;
+
+            const idx = @intFromEnum(p.interface);
+            const is_def = idx < self.default_providers.len and self.default_providers[idx] == p;
+            const state_str: []const u8 = switch (p.target) {
+                .wasm_channel => |ch| if (ch.isActive()) "active" else "stopped",
+                else => "active",
+            };
+            const kind_str: []const u8 = switch (p.target) {
+                .builtin_ramfs => "ramfs",
+                .builtin_kv => "kvconfig",
+                .builtin_net => "netd",
+                .builtin_upi => "kernel",
+                .builtin_uconi => "console",
+                .wasm_channel => "wasm-ipc",
+            };
+            var rbuf: [16]u8 = undefined;
+            pos += (std.fmt.bufPrint(out[pos..], "{s:<28} v{d:<3} {s:<4} {s:<9} {s:<7} {s}\n", .{
+                uri,
+                p.interface_version,
+                if (is_def) "*" else "-",
+                state_str,
+                p.rights.formatShort(&rbuf),
+                kind_str,
+            }) catch return out[0..pos]).len;
+        }
+        return out[0..pos];
+    }
+
+    // -------------------------------------------------------------------------
     // Single-Loop Service Stepper (start -> stepOnce -> restart/finish)
     // -------------------------------------------------------------------------
 
@@ -1279,93 +2187,128 @@ pub const Kernel = struct {
 
         for (rec.grants) |g| {
             const tok_id = self.next_token_id.fetchAdd(1, .monotonic);
-            switch (g.interface) {
-                .ufsi => {
-                    if (rt.fs_ctx != null) continue;
-                    const tok = auth.mintToken(&self.cluster_key, .{
-                        .token_id = tok_id,
-                        .interface = ufsi.interface_id,
-                        .interface_version = ufsi.version,
-                        .subject = rec.name,
-                        .scope = g.scope,
-                        .rights = g.rights,
-                    }) catch {
+            const port_name = if (g.port.len > 0) g.port else manifest_mod.default_port_name;
+
+            // Provider server port (`USVC v1` for `[[provides]]`)
+            if (g.interface == .usvc) {
+                self.mutex.lock();
+                const ch = self.findProviderChannelLocked(rec.name, port_name);
+                self.mutex.unlock();
+                const channel = ch orelse {
+                    rec.logLine("[kernel] missing provider channel for USVC port");
+                    rt.deinit(self);
+                    return .{ .failed = -3 };
+                };
+                channel.activate();
+                rt.provided_channels.append(self.gpa, channel) catch {
+                    channel.deactivate();
+                    rt.deinit(self);
+                    return .{ .failed = -3 };
+                };
+                _ = rt.host_env.grantCapability(.{
+                    .interface = usvc.interface_id,
+                    .interface_version = usvc.version,
+                    .port = port_name,
+                    .target = .{ .async_local = channel.serverEndpoint() },
+                }) catch {
+                    rt.deinit(self);
+                    return .{ .failed = -3 };
+                };
+                continue;
+            }
+
+            const prov = self.resolveProvider(g.interface, g.target) orelse {
+                // Skip unavailable optional host net on bare-metal
+                if (g.interface == .uni and comptime !pal.has_host_net) continue;
+                rec.logLine("[kernel] failed to resolve provider for grant");
+                rt.deinit(self);
+                return .{ .failed = -3 };
+            };
+
+            const eff_rights = auth.Rights.intersect(g.rights, prov.rights);
+            const tok = auth.mintToken(&self.cluster_key, .{
+                .token_id = tok_id,
+                .interface = g.interface,
+                .interface_version = g.interface_version,
+                .subject = rec.name,
+                .scope = g.scope,
+                .rights = eff_rights,
+            }) catch {
+                rt.deinit(self);
+                return .{ .failed = -3 };
+            };
+            const p = auth.verifyToken(&self.cluster_key, &tok, g.interface, g.interface_version, 0) catch {
+                rt.deinit(self);
+                return .{ .failed = -3 };
+            };
+
+            switch (prov.target) {
+                .builtin_ramfs => |target_fs| {
+                    const fb = self.gpa.create(FsBinding) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
-                    const p = auth.verifyToken(&self.cluster_key, &tok, ufsi.interface_id, ufsi.version, 0) catch {
+                    fb.ctx = .{ .fs = target_fs };
+                    target_fs.initSession(&fb.ctx.session);
+                    target_fs.onAuthenticated(&fb.ctx.session, p);
+                    fb.ep = exec_host.LocalEndpoint.init(svc_gpa, &fb.ctx, LocalFsCtx.dispatch, 32) catch {
+                        target_fs.deinitSession(&fb.ctx.session);
+                        self.gpa.destroy(fb);
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
-                    rt.fs_ctx = .{ .fs = &self.fs };
-                    self.fs.initSession(&rt.fs_ctx.?.session);
-                    self.fs.onAuthenticated(&rt.fs_ctx.?.session, p);
-                    rt.fs_ep = exec_host.LocalEndpoint.init(svc_gpa, &rt.fs_ctx.?, LocalFsCtx.dispatch, 32) catch {
+                    rt.fs_bindings.append(self.gpa, fb) catch {
+                        fb.ep.deinit();
+                        target_fs.deinitSession(&fb.ctx.session);
+                        self.gpa.destroy(fb);
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                     _ = rt.host_env.grantCapability(.{
-                        .interface = ufsi.interface_id,
-                        .interface_version = ufsi.version,
-                        .target = .{ .local = &rt.fs_ep.? },
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
+                        .target = .{ .local = &fb.ep },
                     }) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                 },
-                .uci => {
-                    if (rt.kv_ctx != null) continue;
-                    const tok = auth.mintToken(&self.cluster_key, .{
-                        .token_id = tok_id,
-                        .interface = uci.interface_id,
-                        .interface_version = uci.version,
-                        .subject = rec.name,
-                        .scope = g.scope,
-                        .rights = g.rights,
-                    }) catch {
+                .builtin_kv => {
+                    const kb = self.gpa.create(KvBinding) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
-                    const p = auth.verifyToken(&self.cluster_key, &tok, uci.interface_id, uci.version, 0) catch {
+                    kb.ctx = .{ .store = &self.kv };
+                    self.kv.initSession(&kb.ctx.session);
+                    self.kv.onAuthenticated(&kb.ctx.session, p);
+                    kb.ep = exec_host.LocalEndpoint.init(svc_gpa, &kb.ctx, LocalKvCtx.dispatch, 32) catch {
+                        self.kv.deinitSession(&kb.ctx.session);
+                        self.gpa.destroy(kb);
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
-                    rt.kv_ctx = .{ .store = &self.kv };
-                    self.kv.initSession(&rt.kv_ctx.?.session);
-                    self.kv.onAuthenticated(&rt.kv_ctx.?.session, p);
-                    rt.kv_ep = exec_host.LocalEndpoint.init(svc_gpa, &rt.kv_ctx.?, LocalKvCtx.dispatch, 32) catch {
+                    rt.kv_bindings.append(self.gpa, kb) catch {
+                        kb.ep.deinit();
+                        self.kv.deinitSession(&kb.ctx.session);
+                        self.gpa.destroy(kb);
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                     _ = rt.host_env.grantCapability(.{
-                        .interface = uci.interface_id,
-                        .interface_version = uci.version,
-                        .target = .{ .local = &rt.kv_ep.? },
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
+                        .target = .{ .local = &kb.ep },
                     }) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                 },
-                .uni => {
+                .builtin_net => {
                     if (comptime pal.has_host_net) {
-                        if (rt.net_srv != null) continue;
                         const io = self.host_io orelse continue;
-                        const tok = auth.mintToken(&self.cluster_key, .{
-                            .token_id = tok_id,
-                            .interface = uni.interface_id,
-                            .interface_version = uni.version,
-                            .subject = rec.name,
-                            .scope = g.scope,
-                            .rights = g.rights,
-                        }) catch {
-                            rt.deinit(self);
-                            return .{ .failed = -3 };
-                        };
-                        const p = auth.verifyToken(&self.cluster_key, &tok, uni.interface_id, uni.version, 0) catch {
-                            rt.deinit(self);
-                            return .{ .failed = -3 };
-                        };
-                        rt.net_srv = netd.NetService.init(svc_gpa, io, .{
+                        const ns = netd.NetService.init(svc_gpa, io, .{
                             .principal = p,
                             .require_auth = true,
                             .bound_port_sink = &rec.bound_port,
@@ -1373,78 +2316,75 @@ pub const Kernel = struct {
                             rt.deinit(self);
                             return .{ .failed = -3 };
                         };
+                        rt.net_bindings.append(self.gpa, ns) catch {
+                            ns.deinit();
+                            rt.deinit(self);
+                            return .{ .failed = -3 };
+                        };
                         _ = rt.host_env.grantCapability(.{
-                            .interface = uni.interface_id,
-                            .interface_version = uni.version,
-                            .target = .{ .async_local = rt.net_srv.?.asyncEndpoint() },
+                            .interface = g.interface,
+                            .interface_version = g.interface_version,
+                            .port = port_name,
+                            .target = .{ .async_local = ns.asyncEndpoint() },
                         }) catch {
                             rt.deinit(self);
                             return .{ .failed = -3 };
                         };
                     }
                 },
-                .upi => {
+                .builtin_upi => {
                     if (rt.upi_sess != null) continue;
-                    const tok = auth.mintToken(&self.cluster_key, .{
-                        .token_id = tok_id,
-                        .interface = upi.interface_id,
-                        .interface_version = upi.version,
-                        .subject = rec.name,
-                        .scope = g.scope,
-                        .rights = g.rights,
-                    }) catch {
-                        rt.deinit(self);
-                        return .{ .failed = -3 };
-                    };
-                    const p = auth.verifyToken(&self.cluster_key, &tok, upi.interface_id, upi.version, 0) catch {
-                        rt.deinit(self);
-                        return .{ .failed = -3 };
-                    };
                     rt.upi_sess = self.openUpiSession(p) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                     _ = rt.host_env.grantCapability(.{
-                        .interface = upi.interface_id,
-                        .interface_version = upi.version,
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
                         .target = .{ .async_local = rt.upi_sess.?.asyncEndpoint() },
                     }) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                 },
-                .uconi => {
+                .builtin_uconi => {
                     if (rt.con_sess != null) continue;
                     const con = self.options.console orelse continue;
-                    const tok = auth.mintToken(&self.cluster_key, .{
-                        .token_id = tok_id,
-                        .interface = uconi.interface_id,
-                        .interface_version = uconi.version,
-                        .subject = rec.name,
-                        .scope = g.scope,
-                        .rights = g.rights,
-                    }) catch {
-                        rt.deinit(self);
-                        return .{ .failed = -3 };
-                    };
-                    const p = auth.verifyToken(&self.cluster_key, &tok, uconi.interface_id, uconi.version, 0) catch {
-                        rt.deinit(self);
-                        return .{ .failed = -3 };
-                    };
                     rt.con_sess = con.openSession(p) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                     _ = rt.host_env.grantCapability(.{
-                        .interface = uconi.interface_id,
-                        .interface_version = uconi.version,
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
                         .target = .{ .async_local = rt.con_sess.?.asyncEndpoint() },
                     }) catch {
                         rt.deinit(self);
                         return .{ .failed = -3 };
                     };
                 },
-                else => {},
+                .wasm_channel => |ch| {
+                    const cs = ch.openConsumerSession(self.gpa, p) catch {
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    rt.consumer_sessions.append(self.gpa, cs) catch {
+                        cs.deinit();
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                    _ = rt.host_env.grantCapability(.{
+                        .interface = g.interface,
+                        .interface_version = g.interface_version,
+                        .port = port_name,
+                        .target = .{ .async_local = cs.asyncEndpoint() },
+                    }) catch {
+                        rt.deinit(self);
+                        return .{ .failed = -3 };
+                    };
+                },
             }
         }
 

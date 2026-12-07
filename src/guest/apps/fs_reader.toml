@@ -1,0 +1,9 @@
+id = "fs-reader"
+description = "Reads a configured file from its default UFSI port"
+kind = "oneshot"
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [ "ufsi:Read", "ufsi:Traverse" ]

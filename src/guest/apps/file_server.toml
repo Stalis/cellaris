@@ -1,0 +1,48 @@
+id = "file-server"
+description = "Read-only file storage service with separate audit log volume"
+kind = "daemon"
+
+[[provides]]
+port = "output"
+
+  [provides.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [
+    "ufsi:Read",
+    "ufsi:ReadByte",
+    "ufsi:ReadStream",
+    "ufsi:Traverse"
+  ]
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [
+    "ufsi:Read",
+    "ufsi:ReadByte",
+    "ufsi:ReadStream",
+    "ufsi:Traverse"
+  ]
+
+[[depends.required]]
+port = "logs"
+
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [ "ufsi:Traverse", "ufsi:Write", "ufsi:Append" ]
+
+[[depends.optional]]
+port = "web-api"
+
+  [depends.optional.protocol]
+  id = "uni"
+  version = "v1"
+  capabilities = [
+    "uni:RegisterPort",
+    "uni:TcpServe",
+    "uni:TcpRead",
+    "uni:TcpWrite"
+  ]
