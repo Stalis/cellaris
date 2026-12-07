@@ -3,14 +3,14 @@
 //! Usage:
 //!   ramfs-server [--listen <uri>] [--workers <N>] [--inject-delay-ms <ms>]
 //!
-//! Default listen: unix:/tmp/dsos-ramfs.sock#1
+//! Default listen: unix:/tmp/cellaris-ramfs.sock#1
 //! Prints `READY <bound-uri>` to stdout once listening.
 const std = @import("std");
 const Io = std.Io;
-const dsos = @import("service_kernel_project");
-const ramfs = dsos.ramfs;
-const server_rt = dsos.server_rt;
-const transport = dsos.transport;
+const cellaris = @import("cellaris");
+const ramfs = cellaris.ramfs;
+const server_rt = cellaris.server_rt;
+const transport = cellaris.transport;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    var listen_uri: []const u8 = "unix:/tmp/dsos-ramfs.sock#1";
+    var listen_uri: []const u8 = "unix:/tmp/cellaris-ramfs.sock#1";
     var workers: u16 = 4;
     var delay_ms: u64 = 0;
 

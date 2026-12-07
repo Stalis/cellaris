@@ -5,14 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // Core library module
-    const dsos_mod = b.addModule("service_kernel_project", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    // Expose alias "dsos" internally
-    const dsos_internal_mod = b.createModule(.{
+    const cellaris_mod = b.addModule("cellaris", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -26,7 +19,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "cellaris", .module = cellaris_mod },
             },
         }),
     });
@@ -40,7 +33,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "cellaris", .module = cellaris_mod },
             },
         }),
     });
@@ -54,7 +47,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "cellaris", .module = cellaris_mod },
             },
         }),
     });
@@ -62,13 +55,13 @@ pub fn build(b: *std.Build) void {
 
     // Sandboxed Wasm executor binary
     const exec_exe = b.addExecutable(.{
-        .name = "dsos-exec",
+        .name = "cellaris-exec",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/demos/dsos_exec.zig"),
+            .root_source_file = b.path("src/demos/cellaris_exec.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "cellaris", .module = cellaris_mod },
             },
         }),
     });
@@ -76,19 +69,19 @@ pub fn build(b: *std.Build) void {
 
     // Kernel + interactive Wasm shell boot binary
     const boot_exe = b.addExecutable(.{
-        .name = "dsos-boot",
+        .name = "cellaris-boot",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/demos/dsos_boot.zig"),
+            .root_source_file = b.path("src/demos/cellaris_boot.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "service_kernel_project", .module = dsos_mod },
+                .{ .name = "cellaris", .module = cellaris_mod },
             },
         }),
     });
     b.installArtifact(boot_exe);
 
-    // WebAssembly guest target (freestanding: NO WASI, NO POSIX, DSOS ABI only)
+    // WebAssembly guest target (freestanding: NO WASI, NO POSIX, Cellaris ABI only)
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -99,7 +92,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     const guest_sdk_mod = b.createModule(.{
-        .root_source_file = b.path("src/guest/dsos.zig"),
+        .root_source_file = b.path("src/guest/cellaris.zig"),
         .target = wasm_target,
         .optimize = .ReleaseSmall,
         .imports = &.{
@@ -114,7 +107,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -129,7 +122,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -144,7 +137,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -159,7 +152,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -174,7 +167,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -182,20 +175,20 @@ pub fn build(b: *std.Build) void {
     upi_guest_wasm.rdynamic = true;
     b.installArtifact(upi_guest_wasm);
 
-    const dsh_guest_wasm = b.addExecutable(.{
-        .name = "dsh",
+    const cellsh_guest_wasm = b.addExecutable(.{
+        .name = "cellsh",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/dsh.zig"),
+            .root_source_file = b.path("src/guest/apps/cellsh.zig"),
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
-    dsh_guest_wasm.entry = .disabled;
-    dsh_guest_wasm.rdynamic = true;
-    b.installArtifact(dsh_guest_wasm);
+    cellsh_guest_wasm.entry = .disabled;
+    cellsh_guest_wasm.rdynamic = true;
+    b.installArtifact(cellsh_guest_wasm);
 
     const deadlock_guest_wasm = b.addExecutable(.{
         .name = "deadlock-app",
@@ -204,7 +197,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
-                .{ .name = "dsos_guest", .module = guest_sdk_mod },
+                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
             },
         }),
     });
@@ -223,7 +216,7 @@ pub fn build(b: *std.Build) void {
     rogue_guest_wasm.rdynamic = true;
 
     // -------------------------------------------------------------------------
-    // Bare-Metal aarch64 Kernel (`zig-out/bin/dsos-kernel.elf`, QEMU `virt`)
+    // Bare-Metal aarch64 Kernel (`zig-out/bin/cellaris-kernel.elf`, QEMU `virt`)
     // -------------------------------------------------------------------------
     const aarch64_target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
@@ -251,7 +244,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     kernel_root_mod.addAssemblyFile(b.path("src/arch/aarch64/boot.S"));
-    kernel_root_mod.addAnonymousImport("dsh.wasm", .{ .root_source_file = dsh_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("cellsh.wasm", .{ .root_source_file = cellsh_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("ufsi-app.wasm", .{ .root_source_file = ufsi_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("uci-app.wasm", .{ .root_source_file = uci_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("uti-app.wasm", .{ .root_source_file = uti_guest_wasm.getEmittedBin() });
@@ -259,13 +252,13 @@ pub fn build(b: *std.Build) void {
     kernel_root_mod.addAnonymousImport("rogue-app.wasm", .{ .root_source_file = rogue_guest_wasm.getEmittedBin() });
 
     const kernel_elf = b.addExecutable(.{
-        .name = "dsos-kernel.elf",
+        .name = "cellaris-kernel.elf",
         .root_module = kernel_root_mod,
     });
     kernel_elf.setLinkerScript(b.path("src/arch/aarch64/linker.ld"));
 
     const install_kernel = b.addInstallArtifact(kernel_elf, .{});
-    const kernel_step = b.step("kernel", "Build bare-metal aarch64 DSOS kernel ELF (zig-out/bin/dsos-kernel.elf)");
+    const kernel_step = b.step("kernel", "Build bare-metal aarch64 Cellaris kernel ELF (zig-out/bin/cellaris-kernel.elf)");
     kernel_step.dependOn(&install_kernel.step);
 
     const run_qemu = b.addSystemCommand(&.{
@@ -283,7 +276,7 @@ pub fn build(b: *std.Build) void {
     }
     run_qemu.addArg("-kernel");
     run_qemu.addArtifactArg(kernel_elf);
-    const run_qemu_step = b.step("run-qemu", "Boot bare-metal aarch64 DSOS kernel interactively in QEMU");
+    const run_qemu_step = b.step("run-qemu", "Boot bare-metal aarch64 Cellaris kernel interactively in QEMU");
     run_qemu_step.dependOn(&run_qemu.step);
 
     const test_qemu = b.addSystemCommand(&.{ "python3", "tests/qemu_smoke.py" });
@@ -301,7 +294,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
     test_options.addOptionPath("http_server_wasm_path", http_server_wasm.getEmittedBin());
     test_options.addOptionPath("upi_app_wasm_path", upi_guest_wasm.getEmittedBin());
-    test_options.addOptionPath("dsh_wasm_path", dsh_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("cellsh_wasm_path", cellsh_guest_wasm.getEmittedBin());
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
 
@@ -321,8 +314,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .imports = &.{
-                    .{ .name = "dsos", .module = dsos_internal_mod },
-                    .{ .name = "service_kernel_project", .module = dsos_mod },
+                    .{ .name = "cellaris", .module = cellaris_mod },
                     .{ .name = "build_options", .module = test_options_mod },
                 },
             }),
@@ -354,8 +346,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .imports = &.{
-                    .{ .name = "dsos", .module = dsos_internal_mod },
-                    .{ .name = "service_kernel_project", .module = dsos_mod },
+                    .{ .name = "cellaris", .module = cellaris_mod },
                     .{ .name = "build_options", .module = test_options_mod },
                 },
             }),

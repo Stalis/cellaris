@@ -1,4 +1,4 @@
-# DSOS Prototype Limitations and Future Roadmap
+# Cellaris Prototype Limitations and Future Roadmap
 
 ## Implemented in this Prototype
 

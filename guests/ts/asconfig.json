@@ -16,7 +16,7 @@
   "options": {
     "runtime": "stub",
     "use": [
-      "abort=assembly/dsos/dsosAbort"
+      "abort=assembly/cellaris/cellarisAbort"
     ],
     "disable": [
       "simd",

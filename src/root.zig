@@ -1,4 +1,4 @@
-//! Unified root module for the DSOS protocol prototype library.
+//! Unified root module for the Cellaris protocol and kernel library.
 pub const pal = @import("pal/pal.zig");
 pub const wire = @import("protocols/core/wire.zig");
 pub const outcome = @import("protocols/core/outcome.zig");

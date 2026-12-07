@@ -1,8 +1,8 @@
-# DSOS Internal Authorization & UCI v1 (Unified Configuration Interface)
+# Cellaris Internal Authorization & UCI v1 (Unified Configuration Interface)
 
 ## 1. Internal Authorization Architecture
 
-DSOS implements **cryptographic, scope-bound internal authorization** at the protocol and runtime layers (`src/protocols/core/auth.zig`, `src/runtime/server.zig`, `src/runtime/client.zig`):
+Cellaris implements **cryptographic, scope-bound internal authorization** at the protocol and runtime layers (`src/protocols/core/auth.zig`, `src/runtime/server.zig`, `src/runtime/client.zig`):
 
 1. **Signed Capability Tokens (`auth.Token`)**:
    - Minted by the trusted host/kernel using a 32-byte cluster key and **HMAC-SHA256**.
@@ -16,8 +16,8 @@ DSOS implements **cryptographic, scope-bound internal authorization** at the pro
 
 3. **Wasm Sandbox Enforcement**:
    - Sandboxed Wasm guests **never see the cluster secret or raw tokens**.
-   - `dsos-exec` (or the future kernel) mints a scoped token on launch, authenticates the capability connection on the guest's behalf, and hands the guest only an opaque `CapId`.
-   - Because `dsos.submit` hardcodes `interface = cap.interface` (`.uci`), a guest cannot even emit an `InterfaceId.auth` frame to attempt privilege escalation.
+   - `cellaris-exec` (or the kernel) mints a scoped token on launch, authenticates the capability connection on the guest's behalf, and hands the guest only an opaque `CapId`.
+   - Because `cellaris.submit` hardcodes `interface = cap.interface` (`.uci`), a guest cannot even emit an `InterfaceId.auth` frame to attempt privilege escalation.
 
 ## 2. UCI v1 — Unified Configuration Interface (`InterfaceId.uci = 5`)
 
@@ -38,11 +38,11 @@ Key syntax (`uci.validKey`): dot-separated identifiers (`[a-zA-Z0-9_-]+`, max 12
 In-memory SIP mode (zero sockets):
 ```sh
 zig build
-./zig-out/bin/dsos-exec ./zig-out/bin/uci-app.wasm --in-memory-kv --subject app_alpha
+./zig-out/bin/cellaris-exec ./zig-out/bin/uci-app.wasm --in-memory-kv --subject app_alpha
 ```
 
 Multi-process over TCP with `config-server`:
 ```sh
 ./zig-out/bin/config-server --listen tcp:127.0.0.1:7272#2 --auth-secret my-secret --seed app_beta.secret=top-secret &
-./zig-out/bin/dsos-exec ./zig-out/bin/uci-app.wasm --cap uci=tcp:127.0.0.1:7272#2 --subject app_alpha --auth-secret my-secret
+./zig-out/bin/cellaris-exec ./zig-out/bin/uci-app.wasm --cap uci=tcp:127.0.0.1:7272#2 --subject app_alpha --auth-secret my-secret
 ```

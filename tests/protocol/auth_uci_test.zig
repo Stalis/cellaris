@@ -1,12 +1,12 @@
 const std = @import("std");
-const dsos = @import("dsos");
+const cellaris = @import("cellaris");
 const build_options = @import("build_options");
-const wire = dsos.wire;
-const auth = dsos.auth;
-const uci = dsos.uci;
-const kvconfig = dsos.kvconfig;
-const exec_host = dsos.exec_host;
-const wasm = dsos.wasm;
+const wire = cellaris.wire;
+const auth = cellaris.auth;
+const uci = cellaris.uci;
+const kvconfig = cellaris.kvconfig;
+const exec_host = cellaris.exec_host;
+const wasm = cellaris.wasm;
 
 const LocalKvCtx = struct {
     store: *kvconfig.KvConfig,

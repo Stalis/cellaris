@@ -1,16 +1,16 @@
-// AssemblyScript (TypeScript -> Wasm) DSOS Guest SDK.
+// AssemblyScript (TypeScript -> Wasm) Cellaris Guest SDK.
 //
-// Imports STRICTLY from the `"dsos"` host module (zero WASI, zero `env.abort`).
+// Imports STRICTLY from the `"cellaris"` host module (zero WASI, zero `env.abort`).
 // All protocol helpers operate on caller-provided linear-memory scratch regions
 // so concurrent UTI goroutines never race on the stub allocator.
 
-@external("dsos", "cap_count")
+@external("cellaris", "cap_count")
 export declare function abi_cap_count(): i32;
 
-@external("dsos", "cap_info")
+@external("cellaris", "cap_info")
 export declare function abi_cap_info(cap_id: i32, out_ptr: usize): i32;
 
-@external("dsos", "submit")
+@external("cellaris", "submit")
 export declare function abi_submit(
   cap_id: i32,
   opcode: i32,
@@ -19,10 +19,10 @@ export declare function abi_submit(
   out_op_id_ptr: usize
 ): i32;
 
-@external("dsos", "poll")
+@external("cellaris", "poll")
 export declare function abi_poll(cap_id: i32, op_id: i64): i32;
 
-@external("dsos", "wait")
+@external("cellaris", "wait")
 export declare function abi_wait(
   cap_id: i32,
   op_id: i64,
@@ -32,17 +32,17 @@ export declare function abi_wait(
   out_meta_ptr: usize
 ): i32;
 
-@external("dsos", "wait_any")
+@external("cellaris", "wait_any")
 export declare function abi_wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: usize): i32;
 
-@external("dsos", "abandon")
+@external("cellaris", "abandon")
 export declare function abi_abandon(cap_id: i32, op_id: i64): i32;
 
-@external("dsos", "log")
+@external("cellaris", "log")
 export declare function abi_log(ptr: usize, len: i32): i32;
 
 // Replaces AssemblyScript's default `env.abort` so zero forbidden imports exist.
-export function dsosAbort(
+export function cellarisAbort(
   _msg: usize,
   _file: usize,
   _line: u32,
@@ -53,7 +53,7 @@ export function dsosAbort(
   unreachable();
 }
 
-// DSOS Interface IDs
+// Cellaris Interface IDs
 export const IFACE_UFSI: u16 = 1;
 export const IFACE_UTI: u16 = 2;
 export const IFACE_UNI: u16 = 4;

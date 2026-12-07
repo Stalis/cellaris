@@ -1,8 +1,8 @@
-# DSOS Kernel Service Manager & UPI v1 (Unified Process Interface)
+# Cellaris Kernel Service Manager & UPI v1 (Unified Process Interface)
 
 ## 1. Philosophy: The Kernel IS the Service Manager
 
-DSOS has **no separate `initd`, `systemd`, or `supervisord`**. The kernel core (`src/kernel/kernel.zig`) directly owns:
+Cellaris has **no separate `initd`, `systemd`, or `supervisord`**. The kernel core (`src/kernel/kernel.zig`) directly owns:
 1. **Built-in kernel services** registered in the unified service table at boot (IDs `1..5`):
    - `#1 kernel.ufsi` (`RamFs`)
    - `#2 kernel.uci` (`KvConfig`)
@@ -15,7 +15,7 @@ DSOS has **no separate `initd`, `systemd`, or `supervisord`**. The kernel core (
 
 ## 2. UPI v1 Operations (`InterfaceId.upi = 6`)
 
-Exposed to authorized guests (such as a future `dsh.wasm` shell or orchestrator) through the standard `"dsos"` Host ABI (`src/protocols/upi/v1.zig`):
+Exposed to authorized guests (such as `cellsh.wasm` or an orchestrator) through the standard `"cellaris"` Host ABI (`src/protocols/upi/v1.zig`):
 
 | Opcode | Name | Request | Completion | Required Right |
 |---|---|---|---|---|
@@ -31,35 +31,35 @@ Exposed to authorized guests (such as a future `dsh.wasm` shell or orchestrator)
 
 `UPI.STOP` sets the target service's atomic `stop_requested` flag, which `Scheduler.runStart()` checks on every fuel quantum (`4096` instructions) and idle tick. Even an infinite-loop CPU hog or a daemon parked inside `UNI.ACCEPT` stops cleanly within ~1 ms, shutting down its sockets and releasing all memory with zero leaks. Built-in `.kernel` services (`#1..#5`) cannot be stopped (`PermissionDenied`).
 
-## 4. UConI v1 (`InterfaceId.uconi = 7`) & DSOS Shell (`dsh.wasm`)
+## 4. UConI v1 (`InterfaceId.uconi = 7`) & Cellaris Shell (`cellsh.wasm`)
 
 Terminal I/O is itself an explicit capability (`src/protocols/uconi/v1.zig`, `src/services/uconi/uconi.zig`):
 - `WRITE (1)`: writes bytes to the console (requires `write` right).
 - `READ_LINE (2)`: asynchronously reads a line (requires `read` right).
 
-`src/guest/apps/dsh.zig` compiles to `zig-out/bin/dsh.wasm` and runs as a sandboxed Wasm service inside the kernel — both on host (`dsos-boot`) and bare-metal `aarch64` QEMU (see [bare-metal-aarch64.md](bare-metal-aarch64.md)). Boot into the live interactive shell with:
+`src/guest/apps/cellsh.zig` compiles to `zig-out/bin/cellsh.wasm` and runs as a sandboxed Wasm service inside the kernel — both on host (`cellaris-boot`) and bare-metal `aarch64` QEMU (see [bare-metal-aarch64.md](bare-metal-aarch64.md)). Boot into the live interactive shell with:
 
 ```sh
 # Hosted mode (macOS / Linux)
 zig build
-./zig-out/bin/dsos-boot
+./zig-out/bin/cellaris-boot
 
 # Bare-metal aarch64 mode (QEMU virt / Apple Silicon HVF)
 zig build run-qemu          # or: zig build run-qemu -Dhvf=true
 ```
 
-Example session inside `dsh.wasm` using the built-in `svc` service manager:
+Example session inside `cellsh.wasm` using the built-in `svc` service manager:
 ```text
-dsh> caps
-dsh> svc list
-dsh> svc units
-dsh> svc run /http-server.wasm --as webapp --daemon --grant ufsi --grant uci:webapp.:ro --grant uni:tcp:127.0.0.1:8080
-dsh> svc status webapp
-dsh> svc restart webapp
-dsh> svc logs webapp
-dsh> svc stop webapp
-dsh> svc define myweb /http-server.wasm --daemon --restart on-failure --grant ufsi --grant uci:webapp.:ro
-dsh> svc enable myweb
-dsh> svc start myweb
-dsh> exit
+cellaris> caps
+cellaris> svc list
+cellaris> svc units
+cellaris> svc run /http-server.wasm --as webapp --daemon --grant ufsi --grant uci:webapp.:ro --grant uni:tcp:127.0.0.1:8080
+cellaris> svc status webapp
+cellaris> svc restart webapp
+cellaris> svc logs webapp
+cellaris> svc stop webapp
+cellaris> svc define myweb /http-server.wasm --daemon --restart on-failure --grant ufsi --grant uci:webapp.:ro
+cellaris> svc enable myweb
+cellaris> svc start myweb
+cellaris> exit
 ```

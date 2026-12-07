@@ -3,15 +3,15 @@
 //! Usage:
 //!   config-server [--listen <uri>] [--auth-secret <secret>] [--workers <N>] [--seed <k>=<v>]
 //!
-//! Default listen: unix:/tmp/dsos-config.sock#2
+//! Default listen: unix:/tmp/cellaris-config.sock#2
 //! Prints `READY <bound-uri>#<id>` to stdout once listening.
 const std = @import("std");
 const Io = std.Io;
-const dsos = @import("service_kernel_project");
-const auth = dsos.auth;
-const kvconfig = dsos.kvconfig;
-const server_rt = dsos.server_rt;
-const transport = dsos.transport;
+const cellaris = @import("cellaris");
+const auth = cellaris.auth;
+const kvconfig = cellaris.kvconfig;
+const server_rt = cellaris.server_rt;
+const transport = cellaris.transport;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -20,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    var listen_uri: []const u8 = "unix:/tmp/dsos-config.sock#2";
-    var secret: []const u8 = "dsos-dev-secret";
+    var listen_uri: []const u8 = "unix:/tmp/cellaris-config.sock#2";
+    var secret: []const u8 = "cellaris-dev-secret";
     var workers: u16 = 4;
     var seeds: std.ArrayListUnmanaged([]const u8) = .empty;
 

@@ -1,7 +1,7 @@
 const std = @import("std");
-const dsos = @import("dsos");
-const ufsi = dsos.ufsi;
-const wire = dsos.wire;
+const cellaris = @import("cellaris");
+const ufsi = cellaris.ufsi;
+const wire = cellaris.wire;
 
 test "ufsi open request/result round-trip" {
     const req: ufsi.Request = .{

@@ -1,18 +1,18 @@
-//! Sandboxed DSOS WebAssembly HTTP/1.1 Web Server (`wasm32-freestanding`).
+//! Sandboxed Cellaris WebAssembly HTTP/1.1 Web Server (`wasm32-freestanding`).
 //!
-//! Combines all four DSOS system interfaces in a single isolated guest binary:
+//! Combines all four Cellaris system interfaces in a single isolated guest binary:
 //!   * UCI v1  — reads scoped config (`<scope>host`, `<scope>port`, `<scope>title`, `<scope>max_requests`)
 //!   * UFSI v1 — serves static files (`/index.html`, `/<file>`) from RAMFS
 //!   * UNI v1  — listens on TCP and accepts/reads/writes HTTP/1.1 streams
 //!   * UTI v1  — spawns a Go-style goroutine per HTTP connection (`go handleConn(conn)`)
 const std = @import("std");
-const dsos = @import("dsos_guest");
-const uni = dsos.uni;
-const uti = dsos.uti;
+const cellaris = @import("cellaris_guest");
+const uni = cellaris.uni;
+const uti = cellaris.uti;
 
-var g_uni: dsos.UniClient = undefined;
-var g_uti: dsos.UtiClient = undefined;
-var g_ufsi: ?dsos.UfsiClient = null;
+var g_uni: cellaris.UniClient = undefined;
+var g_uti: cellaris.UtiClient = undefined;
+var g_ufsi: ?cellaris.UfsiClient = null;
 
 var g_title_buf: [128]u8 = undefined;
 var g_title_len: usize = 0;
@@ -23,7 +23,7 @@ var g_done_ch: uti.ChanHandle = .invalid;
 
 export fn _start() callconv(.c) i32 {
     run() catch |err| {
-        dsos.logFmt("http-server error: {s}", .{@errorName(err)});
+        cellaris.logFmt("http-server error: {s}", .{@errorName(err)});
         return 1;
     };
     return 0;
@@ -77,7 +77,7 @@ fn sendResponse(conn: uni.NetHandle, status: []const u8, content_type: []const u
     var hdr_buf: [512]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
-        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nX-Powered-By: DSOS-Wasm\r\n\r\n",
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nX-Powered-By: Cellaris-Wasm\r\n\r\n",
         .{ status, content_type, body.len },
     ) catch return;
     _ = g_uni.send(conn, hdr) catch return;
@@ -108,7 +108,7 @@ fn handleConn(conn_raw: u64) callconv(.c) i64 {
         return 0;
     };
 
-    dsos.logFmt("[g={d} req=#{d}] GET {s}", .{ gid, req_num, path });
+    cellaris.logFmt("[g={d} req=#{d}] GET {s}", .{ gid, req_num, path });
 
     if (std.mem.eql(u8, path, "/health")) {
         sendResponse(conn, "200 OK", "text/plain", "ok\n");
@@ -146,26 +146,26 @@ fn handleConn(conn_raw: u64) callconv(.c) i64 {
 }
 
 fn run() !void {
-    g_uni = dsos.UniClient.discover() orelse {
-        dsos.logStr("No UNI v1 capability granted!");
+    g_uni = cellaris.UniClient.discover() orelse {
+        cellaris.logStr("No UNI v1 capability granted!");
         return error.AbiFailed;
     };
-    g_uti = dsos.UtiClient.discover() orelse {
-        dsos.logStr("No UTI v1 capability granted!");
+    g_uti = cellaris.UtiClient.discover() orelse {
+        cellaris.logStr("No UTI v1 capability granted!");
         return error.AbiFailed;
     };
-    g_ufsi = dsos.UfsiClient.discover();
+    g_ufsi = cellaris.UfsiClient.discover();
 
     var host_buf: [64]u8 = undefined;
     var host_len: usize = 9;
     @memcpy(host_buf[0..9], "127.0.0.1");
     var port: u16 = 8080;
     var max_requests: u32 = 0; // 0 = serve forever
-    setTitle("DSOS Sandboxed Wasm HTTP Server");
+    setTitle("Cellaris Sandboxed Wasm HTTP Server");
     setScope("default.");
 
     // Load scoped config from UCI v1 if granted
-    if (dsos.UciClient.discover()) |cfg| {
+    if (cellaris.UciClient.discover()) |cfg| {
         if (cfg.whoami()) |me| {
             setScope(me.scope());
             var kbuf: [128]u8 = undefined;
@@ -208,7 +208,7 @@ fn run() !void {
                 var html_buf: [512]u8 = undefined;
                 if (std.fmt.bufPrint(
                     &html_buf,
-                    "<!doctype html><html><body><h1>{s}</h1><p>Served from sandboxed Wasm via DSOS (UNI + UFSI + UCI + UTI goroutines).</p></body></html>\n",
+                    "<!doctype html><html><body><h1>{s}</h1><p>Served from sandboxed Wasm via Cellaris (UNI + UFSI + UCI + UTI goroutines).</p></body></html>\n",
                     .{titleSlice()},
                 )) |html| {
                     _ = fs.writeChunk(fh, 0, html) catch {};
@@ -221,7 +221,7 @@ fn run() !void {
     const listen_res = try g_uni.listen(host, port);
     defer g_uni.close(listen_res.listener) catch {};
 
-    dsos.logFmt("HTTP listening on http://{s}:{d}/ (title=\"{s}\")", .{ host, listen_res.bound_port, titleSlice() });
+    cellaris.logFmt("HTTP listening on http://{s}:{d}/ (title=\"{s}\")", .{ host, listen_res.bound_port, titleSlice() });
 
     if (max_requests > 0) {
         g_done_ch = try g_uti.chanCreate(max_requests);
@@ -242,6 +242,6 @@ fn run() !void {
         while (done < max_requests) : (done += 1) {
             _ = try g_uti.chanRecv(g_done_ch, &tmp);
         }
-        dsos.logFmt("HTTP server cleanly served {d} requests and exited.", .{max_requests});
+        cellaris.logFmt("HTTP server cleanly served {d} requests and exited.", .{max_requests});
     }
 }

@@ -55,7 +55,7 @@ pub const Endpoint = struct {
     pub const ParseError = error{InvalidEndpoint};
 
     /// URI forms (the `#id` suffix is optional, decimal or 0x-hex):
-    ///   unix:/tmp/dsos-ramfs.sock#16
+    ///   unix:/tmp/cellaris-ramfs.sock#16
     ///   tcp:127.0.0.1:7070#0x10
     /// The returned value borrows `uri`.
     pub fn parse(uri: []const u8, default_id: wire.EndpointId) ParseError!Endpoint {

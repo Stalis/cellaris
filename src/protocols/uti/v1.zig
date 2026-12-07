@@ -1,6 +1,6 @@
 //! Layer A — UTI v1 (Unified Threading Interface) operations and codec.
 //!
-//! Go-inspired goroutine & CSP channel protocol over DSOS async messaging.
+//! Go-inspired goroutine & CSP channel protocol over Cellaris async messaging.
 //!
 //! Payload encodings (little-endian, canonical, trailing bytes rejected):
 //!

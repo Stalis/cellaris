@@ -1,6 +1,6 @@
 //! Layer D — Asynchronous TCP Network Service implementing UNI v1 (`netd`).
 //!
-//! Exposed to sandboxed DSOS guests via `exec_host.AsyncEndpoint`:
+//! Exposed to sandboxed Cellaris guests via `exec_host.AsyncEndpoint`:
 //!   * `LISTEN` validates scope authorization (e.g. `tcp:127.0.0.1:8080` or
 //!     `tcp:127.0.0.1:` or `*`) and binds a TCP listener immediately.
 //!   * `ACCEPT`, `RECV`, and `SEND` run asynchronously on an `Io.Group` so

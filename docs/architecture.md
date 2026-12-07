@@ -1,8 +1,8 @@
-# DSOS Distributed Service Protocol Architecture
+# Cellaris Distributed Service Protocol Architecture
 
 ## 1. Overview and Core Philosophy
 
-This prototype validates the foundational communication architecture for a future **Distributed Service-Oriented Operating System (DSOS)**. In DSOS, every system facility (filesystem, networking, memory management, scheduler, drivers) is a service exposed via an asynchronous, typed message interface addressed by logical endpoint IDs.
+This prototype validates the foundational communication architecture for **Cellaris**, a **Distributed Service-Oriented Operating System**. In Cellaris, every system facility (filesystem, networking, memory management, scheduler, drivers) is a service exposed via an asynchronous, typed message interface addressed by logical endpoint IDs.
 
 The prototype implements this architecture in userspace on top of macOS and Linux using **Zig 0.17.0 stable**, establishing:
 

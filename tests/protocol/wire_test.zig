@@ -1,6 +1,6 @@
 const std = @import("std");
-const dsos = @import("dsos");
-const wire = dsos.wire;
+const cellaris = @import("cellaris");
+const wire = cellaris.wire;
 
 test "wire header round-trip" {
     const h: wire.Header = .{

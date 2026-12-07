@@ -5,10 +5,10 @@
 //! 4. Service termination during an outstanding operation: client unblocks within
 //!    a bounded timeout and reports `outcome_unknown` or failure rather than hanging.
 const std = @import("std");
-const dsos = @import("dsos");
-const transport = dsos.transport;
-const ufsi_client = dsos.ufsi_client;
-const wire = dsos.wire;
+const cellaris = @import("cellaris");
+const transport = cellaris.transport;
+const ufsi_client = cellaris.ufsi_client;
+const wire = cellaris.wire;
 const build_options = @import("build_options");
 
 const SpawnedServer = struct {
@@ -69,7 +69,7 @@ fn runScenario(gpa: std.mem.Allocator, io: std.Io, uri: []const u8) !void {
     defer client.closeClient();
 
     const file_path = "/integration.txt";
-    const payload = "Integration test payload over DSOS protocol substrate.";
+    const payload = "Integration test payload over Cellaris protocol substrate.";
 
     // Stat missing
     const st0 = try client.stat(file_path, .none);
@@ -114,7 +114,7 @@ test "integration: separate-process RAMFS over Unix domain socket" {
     var rand: u64 = 0;
     io.random(std.mem.asBytes(&rand));
     var path_buf: [128]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/dsos-integ-{x}.sock#1", .{rand});
+    const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/cellaris-integ-{x}.sock#1", .{rand});
 
     var uri_buf: [160]u8 = undefined;
     const listen_arg = try std.fmt.bufPrint(&uri_buf, "unix:{s}", .{sock_path});
@@ -177,7 +177,7 @@ test "integration: service termination during outstanding operation does not han
 
     // The operation was accepted before kill, so on disconnect its local
     // outcome becomes outcome_unknown.
-    try std.testing.expectEqual(dsos.client_rt.Outcome.outcome_unknown, outcome);
+    try std.testing.expectEqual(cellaris.client_rt.Outcome.outcome_unknown, outcome);
 }
 
 test "integration: sandboxed Wasm guest talks to separate-process RAMFS over TCP" {
@@ -194,18 +194,18 @@ test "integration: sandboxed Wasm guest talks to separate-process RAMFS over TCP
     defer gpa.free(wasm_bytes);
 
     const ep = try transport.Endpoint.parse(server.uri, 1);
-    const conn = try dsos.client_rt.Connection.connect(gpa, io, ep, .{});
+    const conn = try cellaris.client_rt.Connection.connect(gpa, io, ep, .{});
     defer conn.close();
 
-    var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+    var host_env = cellaris.exec_host.Host.init(gpa, .{ .log_enabled = true });
     defer host_env.deinit();
     _ = try host_env.grantCapability(.{
-        .interface = dsos.ufsi.interface_id,
-        .interface_version = dsos.ufsi.version,
+        .interface = cellaris.ufsi.interface_id,
+        .interface_version = cellaris.ufsi.version,
         .target = .{ .connection = conn },
     });
 
-    const res = try dsos.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
+    const res = try cellaris.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
     try std.testing.expectEqual(@as(i32, 0), res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, host_env.capturedLogs(), "Wasm guest completed successfully!") != null);
 
@@ -214,15 +214,15 @@ test "integration: sandboxed Wasm guest talks to separate-process RAMFS over TCP
     defer verifier.closeClient();
     const content = try verifier.readFile(gpa, "/wasm-hello.txt", 1024, .none);
     defer gpa.free(content);
-    try std.testing.expectEqualStrings("Hello from sandboxed DSOS WebAssembly guest!", content);
+    try std.testing.expectEqualStrings("Hello from sandboxed Cellaris WebAssembly guest!", content);
 }
 
 test "integration: authenticated UCI config-server enforces isolation over TCP for native & Wasm clients" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const secret = "integration-cluster-secret";
-    const auth_key = dsos.auth.deriveKey(secret);
-    const wrong_key = dsos.auth.deriveKey("wrong-secret");
+    const auth_key = cellaris.auth.deriveKey(secret);
+    const wrong_key = cellaris.auth.deriveKey("wrong-secret");
 
     var server = try spawnBinary(
         gpa,
@@ -240,17 +240,17 @@ test "integration: authenticated UCI config-server enforces isolation over TCP f
 
     // 1. Unauthenticated client is rejected before execution
     {
-        var unauth = try dsos.uci_client.Client.connect(gpa, io, ep, .{});
+        var unauth = try cellaris.uci_client.Client.connect(gpa, io, ep, .{});
         defer unauth.closeClient();
         try std.testing.expectError(error.Unauthenticated, unauth.get(gpa, "app_beta.secret", .none));
 
         // Forged token signed with wrong key is rejected
-        const forged = try dsos.auth.mintToken(&wrong_key, .{
+        const forged = try cellaris.auth.mintToken(&wrong_key, .{
             .interface = .uci,
             .interface_version = 1,
             .subject = "hacker",
             .scope = "*",
-            .rights = dsos.auth.Rights.all,
+            .rights = cellaris.auth.Rights.all,
         });
         try std.testing.expectError(error.PermissionDenied, unauth.authenticate(&forged, .none));
     }
@@ -260,42 +260,42 @@ test "integration: authenticated UCI config-server enforces isolation over TCP f
         const wasm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, build_options.uci_app_wasm_path, gpa, .limited(8 * 1024 * 1024));
         defer gpa.free(wasm_bytes);
 
-        const conn = try dsos.client_rt.Connection.connect(gpa, io, ep, .{});
+        const conn = try cellaris.client_rt.Connection.connect(gpa, io, ep, .{});
         defer conn.close();
-        const alpha_tok = try dsos.auth.mintToken(&auth_key, .{
+        const alpha_tok = try cellaris.auth.mintToken(&auth_key, .{
             .token_id = 10,
             .interface = .uci,
             .interface_version = 1,
             .subject = "app_alpha",
             .scope = "app_alpha.",
-            .rights = dsos.auth.Rights.read_write,
+            .rights = cellaris.auth.Rights.read_write,
         });
         try conn.authenticate(&alpha_tok, .none);
 
-        var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+        var host_env = cellaris.exec_host.Host.init(gpa, .{ .log_enabled = true });
         defer host_env.deinit();
         _ = try host_env.grantCapability(.{
-            .interface = dsos.uci.interface_id,
-            .interface_version = dsos.uci.version,
+            .interface = cellaris.uci.interface_id,
+            .interface_version = cellaris.uci.version,
             .target = .{ .connection = conn },
         });
 
-        const res = try dsos.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
+        const res = try cellaris.wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = 5_000_000 });
         try std.testing.expectEqual(@as(i32, 0), res.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, host_env.capturedLogs(), "UCI Wasm guest completed successfully!") != null);
     }
 
     // 3. Admin client verifies both namespaces on the daemon
     {
-        var admin = try dsos.uci_client.Client.connect(gpa, io, ep, .{});
+        var admin = try cellaris.uci_client.Client.connect(gpa, io, ep, .{});
         defer admin.closeClient();
-        const admin_tok = try dsos.auth.mintToken(&auth_key, .{
+        const admin_tok = try cellaris.auth.mintToken(&auth_key, .{
             .token_id = 99,
             .interface = .uci,
             .interface_version = 1,
             .subject = "system.admin",
             .scope = "*",
-            .rights = dsos.auth.Rights.all,
+            .rights = cellaris.auth.Rights.all,
         });
         try admin.authenticate(&admin_tok, .none);
 
@@ -311,7 +311,7 @@ test "integration: authenticated UCI config-server enforces isolation over TCP f
 
 fn httpGet(gpa: std.mem.Allocator, io: std.Io, port: u16, path: []const u8) ![]u8 {
     const ip = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-    const stream = try dsos.tcp_transport.connect(io, ip);
+    const stream = try cellaris.tcp_transport.connect(io, ip);
     defer stream.close(io);
 
     var wbuf: [512]u8 = undefined;
@@ -334,17 +334,17 @@ fn httpGet(gpa: std.mem.Allocator, io: std.Io, port: u16, path: []const u8) ![]u
 test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + UTI goroutines" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const key = dsos.auth.deriveKey("http-integ-secret");
+    const key = cellaris.auth.deriveKey("http-integ-secret");
 
     const wasm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, build_options.http_server_wasm_path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(wasm_bytes);
 
     // 1. Setup RAMFS (UFSI v1)
-    var fs = dsos.ramfs.RamFs.init(gpa, io, .{});
+    var fs = cellaris.ramfs.RamFs.init(gpa, io, .{});
     defer fs.deinit();
     const LocalFsCtx = struct {
-        fs: *dsos.ramfs.RamFs,
-        session: dsos.ramfs.SessionState = undefined,
+        fs: *cellaris.ramfs.RamFs,
+        session: cellaris.ramfs.SessionState = undefined,
         fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.fs.handle(&self.session, op, payload, out);
@@ -353,20 +353,20 @@ test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + U
     var fs_ctx: LocalFsCtx = .{ .fs = &fs };
     fs.initSession(&fs_ctx.session);
     defer fs.deinitSession(&fs_ctx.session);
-    var fs_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &fs_ctx, LocalFsCtx.dispatch, 32);
+    var fs_ep = try cellaris.exec_host.LocalEndpoint.init(gpa, &fs_ctx, LocalFsCtx.dispatch, 32);
     defer fs_ep.deinit();
 
     // 2. Setup KvConfig (UCI v1) scoped to "webapp."
-    var kv = dsos.kvconfig.KvConfig.init(gpa, io, .{});
+    var kv = cellaris.kvconfig.KvConfig.init(gpa, io, .{});
     defer kv.deinit();
     try kv.seed("webapp.host", "127.0.0.1");
     try kv.seed("webapp.port", "0");
-    try kv.seed("webapp.title", "DSOS Live Web");
+    try kv.seed("webapp.title", "Cellaris Live Web");
     try kv.seed("webapp.max_requests", "4");
 
     const LocalKvCtx = struct {
-        store: *dsos.kvconfig.KvConfig,
-        session: dsos.kvconfig.SessionState = undefined,
+        store: *cellaris.kvconfig.KvConfig,
+        session: cellaris.kvconfig.SessionState = undefined,
         fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.store.handle(&self.session, op, payload, out);
@@ -375,55 +375,55 @@ test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + U
     var kv_ctx: LocalKvCtx = .{ .store = &kv };
     kv.initSession(&kv_ctx.session);
     defer kv.deinitSession(&kv_ctx.session);
-    const kv_tok = try dsos.auth.mintToken(&key, .{
+    const kv_tok = try cellaris.auth.mintToken(&key, .{
         .interface = .uci,
         .interface_version = 1,
         .subject = "webapp",
         .scope = "webapp.",
-        .rights = dsos.auth.Rights.read_only,
+        .rights = cellaris.auth.Rights.read_only,
     });
-    kv.onAuthenticated(&kv_ctx.session, try dsos.auth.verifyToken(&key, &kv_tok, .uci, 1, 0));
-    var kv_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &kv_ctx, LocalKvCtx.dispatch, 32);
+    kv.onAuthenticated(&kv_ctx.session, try cellaris.auth.verifyToken(&key, &kv_tok, .uci, 1, 0));
+    var kv_ep = try cellaris.exec_host.LocalEndpoint.init(gpa, &kv_ctx, LocalKvCtx.dispatch, 32);
     defer kv_ep.deinit();
 
     // 3. Setup async NetService (UNI v1) scoped to "tcp:127.0.0.1:"
-    const net_tok = try dsos.auth.mintToken(&key, .{
+    const net_tok = try cellaris.auth.mintToken(&key, .{
         .interface = .uni,
         .interface_version = 1,
         .subject = "webapp",
         .scope = "tcp:127.0.0.1:",
-        .rights = dsos.auth.Rights.read_write,
+        .rights = cellaris.auth.Rights.read_write,
     });
-    const net_principal = try dsos.auth.verifyToken(&key, &net_tok, .uni, 1, 0);
-    const net_srv = try dsos.netd.NetService.init(gpa, io, .{
+    const net_principal = try cellaris.auth.verifyToken(&key, &net_tok, .uni, 1, 0);
+    const net_srv = try cellaris.netd.NetService.init(gpa, io, .{
         .principal = net_principal,
         .require_auth = true,
     });
     defer net_srv.deinit();
 
     // 4. Grant all capabilities to the sandboxed Wasm host
-    var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+    var host_env = cellaris.exec_host.Host.init(gpa, .{ .log_enabled = true });
     defer host_env.deinit();
     _ = try host_env.grantCapability(.{
-        .interface = dsos.ufsi.interface_id,
-        .interface_version = dsos.ufsi.version,
+        .interface = cellaris.ufsi.interface_id,
+        .interface_version = cellaris.ufsi.version,
         .target = .{ .local = &fs_ep },
     });
     _ = try host_env.grantCapability(.{
-        .interface = dsos.uci.interface_id,
-        .interface_version = dsos.uci.version,
+        .interface = cellaris.uci.interface_id,
+        .interface_version = cellaris.uci.version,
         .target = .{ .local = &kv_ep },
     });
     _ = try host_env.grantCapability(.{
-        .interface = dsos.uni.interface_id,
-        .interface_version = dsos.uni.version,
+        .interface = cellaris.uni.interface_id,
+        .interface_version = cellaris.uni.version,
         .target = .{ .async_local = net_srv.asyncEndpoint() },
     });
 
     // Run Wasm HTTP server in a concurrent host task (unlimited lifetime fuel, 4096 quantum)
     const ServerRunner = struct {
-        fn run(a: std.mem.Allocator, bytes: []const u8, h: *dsos.exec_host.Host, io_inst: std.Io) dsos.wasm.ScheduledExecError!dsos.scheduler.RunStats {
-            return dsos.wasm.executeScheduled(a, bytes, h, .{}, .{ .fuel = null }, .{
+        fn run(a: std.mem.Allocator, bytes: []const u8, h: *cellaris.exec_host.Host, io_inst: std.Io) cellaris.wasm.ScheduledExecError!cellaris.scheduler.RunStats {
+            return cellaris.wasm.executeScheduled(a, bytes, h, .{}, .{ .fuel = null }, .{
                 .quantum = 4096,
                 .virtual_clock = true,
                 .io = io_inst,
@@ -447,14 +447,14 @@ test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + U
         const r1 = try httpGet(gpa, io, port, "/");
         defer gpa.free(r1);
         try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>DSOS Live Web</h1>") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r1, "X-Powered-By: DSOS-Wasm") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>Cellaris Live Web</h1>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "X-Powered-By: Cellaris-Wasm") != null);
     }
     {
         const r2 = try httpGet(gpa, io, port, "/api/info");
         defer gpa.free(r2);
         try std.testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, r2, "\"server\":\"DSOS Live Web\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\"server\":\"Cellaris Live Web\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r2, "\"scope\":\"webapp.\"") != null);
     }
     {
@@ -478,7 +478,7 @@ test "integration: sandboxed Wasm HTTP/1.1 server combining UNI + UFSI + UCI + U
 test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TCP" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const key = dsos.auth.deriveKey("ts-http-integ-secret");
+    const key = cellaris.auth.deriveKey("ts-http-integ-secret");
 
     const wasm_bytes = std.Io.Dir.cwd().readFileAlloc(io, "guests/ts/build/ts-http-server.wasm", gpa, .limited(8 * 1024 * 1024)) catch {
         // Skip gracefully if `bun run --cwd guests/ts build` has not been run.
@@ -487,11 +487,11 @@ test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TC
     defer gpa.free(wasm_bytes);
 
     // 1. Setup RAMFS (UFSI v1)
-    var fs = dsos.ramfs.RamFs.init(gpa, io, .{});
+    var fs = cellaris.ramfs.RamFs.init(gpa, io, .{});
     defer fs.deinit();
     const LocalFsCtx = struct {
-        fs: *dsos.ramfs.RamFs,
-        session: dsos.ramfs.SessionState = undefined,
+        fs: *cellaris.ramfs.RamFs,
+        session: cellaris.ramfs.SessionState = undefined,
         fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.fs.handle(&self.session, op, payload, out);
@@ -500,20 +500,20 @@ test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TC
     var fs_ctx: LocalFsCtx = .{ .fs = &fs };
     fs.initSession(&fs_ctx.session);
     defer fs.deinitSession(&fs_ctx.session);
-    var fs_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &fs_ctx, LocalFsCtx.dispatch, 32);
+    var fs_ep = try cellaris.exec_host.LocalEndpoint.init(gpa, &fs_ctx, LocalFsCtx.dispatch, 32);
     defer fs_ep.deinit();
 
     // 2. Setup KvConfig (UCI v1) scoped to "tsweb."
-    var kv = dsos.kvconfig.KvConfig.init(gpa, io, .{});
+    var kv = cellaris.kvconfig.KvConfig.init(gpa, io, .{});
     defer kv.deinit();
     try kv.seed("tsweb.host", "127.0.0.1");
     try kv.seed("tsweb.port", "0");
-    try kv.seed("tsweb.title", "DSOS TypeScript Web");
+    try kv.seed("tsweb.title", "Cellaris TypeScript Web");
     try kv.seed("tsweb.max_requests", "4");
 
     const LocalKvCtx = struct {
-        store: *dsos.kvconfig.KvConfig,
-        session: dsos.kvconfig.SessionState = undefined,
+        store: *cellaris.kvconfig.KvConfig,
+        session: cellaris.kvconfig.SessionState = undefined,
         fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) wire.DispatchResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.store.handle(&self.session, op, payload, out);
@@ -522,53 +522,53 @@ test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TC
     var kv_ctx: LocalKvCtx = .{ .store = &kv };
     kv.initSession(&kv_ctx.session);
     defer kv.deinitSession(&kv_ctx.session);
-    const kv_tok = try dsos.auth.mintToken(&key, .{
+    const kv_tok = try cellaris.auth.mintToken(&key, .{
         .interface = .uci,
         .interface_version = 1,
         .subject = "tsweb",
         .scope = "tsweb.",
-        .rights = dsos.auth.Rights.read_only,
+        .rights = cellaris.auth.Rights.read_only,
     });
-    kv.onAuthenticated(&kv_ctx.session, try dsos.auth.verifyToken(&key, &kv_tok, .uci, 1, 0));
-    var kv_ep = try dsos.exec_host.LocalEndpoint.init(gpa, &kv_ctx, LocalKvCtx.dispatch, 32);
+    kv.onAuthenticated(&kv_ctx.session, try cellaris.auth.verifyToken(&key, &kv_tok, .uci, 1, 0));
+    var kv_ep = try cellaris.exec_host.LocalEndpoint.init(gpa, &kv_ctx, LocalKvCtx.dispatch, 32);
     defer kv_ep.deinit();
 
     // 3. Setup async NetService (UNI v1) scoped to "tcp:127.0.0.1:"
-    const net_tok = try dsos.auth.mintToken(&key, .{
+    const net_tok = try cellaris.auth.mintToken(&key, .{
         .interface = .uni,
         .interface_version = 1,
         .subject = "tsweb",
         .scope = "tcp:127.0.0.1:",
-        .rights = dsos.auth.Rights.read_write,
+        .rights = cellaris.auth.Rights.read_write,
     });
-    const net_principal = try dsos.auth.verifyToken(&key, &net_tok, .uni, 1, 0);
-    const net_srv = try dsos.netd.NetService.init(gpa, io, .{
+    const net_principal = try cellaris.auth.verifyToken(&key, &net_tok, .uni, 1, 0);
+    const net_srv = try cellaris.netd.NetService.init(gpa, io, .{
         .principal = net_principal,
         .require_auth = true,
     });
     defer net_srv.deinit();
 
-    var host_env = dsos.exec_host.Host.init(gpa, .{ .log_enabled = true });
+    var host_env = cellaris.exec_host.Host.init(gpa, .{ .log_enabled = true });
     defer host_env.deinit();
     _ = try host_env.grantCapability(.{
-        .interface = dsos.ufsi.interface_id,
-        .interface_version = dsos.ufsi.version,
+        .interface = cellaris.ufsi.interface_id,
+        .interface_version = cellaris.ufsi.version,
         .target = .{ .local = &fs_ep },
     });
     _ = try host_env.grantCapability(.{
-        .interface = dsos.uci.interface_id,
-        .interface_version = dsos.uci.version,
+        .interface = cellaris.uci.interface_id,
+        .interface_version = cellaris.uci.version,
         .target = .{ .local = &kv_ep },
     });
     _ = try host_env.grantCapability(.{
-        .interface = dsos.uni.interface_id,
-        .interface_version = dsos.uni.version,
+        .interface = cellaris.uni.interface_id,
+        .interface_version = cellaris.uni.version,
         .target = .{ .async_local = net_srv.asyncEndpoint() },
     });
 
     const ServerRunner = struct {
-        fn run(a: std.mem.Allocator, bytes: []const u8, h: *dsos.exec_host.Host, io_inst: std.Io) dsos.wasm.ScheduledExecError!dsos.scheduler.RunStats {
-            return dsos.wasm.executeScheduled(a, bytes, h, .{}, .{ .fuel = null }, .{
+        fn run(a: std.mem.Allocator, bytes: []const u8, h: *cellaris.exec_host.Host, io_inst: std.Io) cellaris.wasm.ScheduledExecError!cellaris.scheduler.RunStats {
+            return cellaris.wasm.executeScheduled(a, bytes, h, .{}, .{ .fuel = null }, .{
                 .quantum = 4096,
                 .virtual_clock = true,
                 .io = io_inst,
@@ -590,8 +590,8 @@ test "integration: AssemblyScript (TypeScript) Wasm HTTP/1.1 server over real TC
         const r1 = try httpGet(gpa, io, port, "/");
         defer gpa.free(r1);
         try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>DSOS TypeScript Web</h1>") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r1, "X-Powered-By: DSOS-AssemblyScript") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "<h1>Cellaris TypeScript Web</h1>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r1, "X-Powered-By: Cellaris-AssemblyScript") != null);
     }
     {
         const r2 = try httpGet(gpa, io, port, "/api/info");
@@ -620,7 +620,7 @@ test "integration: Kernel manages HTTP server as a supervised daemon service via
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const kern = try dsos.kernel.Kernel.init(gpa, io, .{});
+    const kern = try cellaris.kernel.Kernel.init(gpa, io, .{});
     defer kern.deinit();
     try kern.startBackgroundPump(io);
     defer kern.stopBackgroundPump();
@@ -641,9 +641,9 @@ test "integration: Kernel manages HTTP server as a supervised daemon service via
         .name = "webd",
         .module_path = "/http-server.wasm",
         .grants = &.{
-            .{ .interface = .ufsi, .rights = dsos.auth.Rights.read_write, .scope = "*" },
-            .{ .interface = .uci, .rights = dsos.auth.Rights.read_only, .scope = "webd." },
-            .{ .interface = .uni, .rights = dsos.auth.Rights.read_write, .scope = "tcp:127.0.0.1:" },
+            .{ .interface = .ufsi, .rights = cellaris.auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = cellaris.auth.Rights.read_only, .scope = "webd." },
+            .{ .interface = .uni, .rights = cellaris.auth.Rights.read_write, .scope = "tcp:127.0.0.1:" },
         },
     });
 
@@ -677,5 +677,5 @@ test "integration: Kernel manages HTTP server as a supervised daemon service via
     // Gracefully stop the long-lived daemon via kernel UPI.STOP
     try kern.stopService(sid);
     const wres = try kern.waitService(sid);
-    try std.testing.expectEqual(dsos.upi.ServiceState.killed, wres.state);
+    try std.testing.expectEqual(cellaris.upi.ServiceState.killed, wres.state);
 }

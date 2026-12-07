@@ -1,4 +1,4 @@
-//! Demonstrations of the DSOS protocol architecture.
+//! Demonstrations of the Cellaris protocol architecture.
 //!
 //! Demonstrates:
 //!   Demo A (local):  write, open, chunked read, close, stat over Unix domain sockets.
@@ -13,10 +13,10 @@
 //!   ufsi-demo --all <unix-uri> <tcp-uri>
 const std = @import("std");
 const Io = std.Io;
-const dsos = @import("service_kernel_project");
-const transport = dsos.transport;
-const ufsi_client = dsos.ufsi_client;
-const wire = dsos.wire;
+const cellaris = @import("cellaris");
+const transport = cellaris.transport;
+const ufsi_client = cellaris.ufsi_client;
+const wire = cellaris.wire;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();

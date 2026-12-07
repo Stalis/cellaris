@@ -20,7 +20,7 @@ const wire = @import("../protocols/core/wire.zig");
 const outcome_mod = @import("../protocols/core/outcome.zig");
 const auth = @import("../protocols/core/auth.zig");
 const transport = @import("../transports/transport.zig");
-const log = std.log.scoped(.dsos_client);
+const log = std.log.scoped(.cellaris_client);
 
 pub const State = outcome_mod.State;
 pub const Completion = outcome_mod.Completion;
@@ -248,7 +248,7 @@ pub const Connection = struct {
         OutcomeUnknown,
     };
 
-    /// Authenticates this connection session with a signed DSOS capability token.
+    /// Authenticates this connection session with a signed Cellaris capability token.
     pub fn authenticate(c: *Connection, token: *const auth.Token, timeout: Io.Timeout) AuthError!void {
         var buf: [auth.max_encoded_len]u8 = undefined;
         const payload = auth.encodeToken(token, &buf) catch return error.PayloadTooLarge;

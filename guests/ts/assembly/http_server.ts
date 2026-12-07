@@ -1,6 +1,6 @@
-// Sandboxed DSOS HTTP/1.1 Web Server written in AssemblyScript (TypeScript -> Wasm).
+// Sandboxed Cellaris HTTP/1.1 Web Server written in AssemblyScript (TypeScript -> Wasm).
 //
-// Uses all 4 DSOS interfaces strictly via `"dsos"` hostcalls:
+// Uses all 4 Cellaris interfaces strictly via `"cellaris"` hostcalls:
 //   * UCI v1  — scoped config (`<scope>host`, `<scope>port`, `<scope>title`, `<scope>max_requests`)
 //   * UFSI v1 — static file serving (`/index.html`, `/<file>`) from RAMFS
 //   * UNI v1  — TCP listener & async HTTP/1.1 streams
@@ -38,7 +38,7 @@ import {
   utiSpawn,
   writeAscii,
   writeU64Dec,
-} from "./dsos";
+} from "./cellaris";
 
 const POOL_SLOTS: i32 = 8;
 const SLOT_SIZE: usize = 16384; // 16 KiB per concurrent goroutine
@@ -46,7 +46,7 @@ const SLOT_SIZE: usize = 16384; // 16 KiB per concurrent goroutine
 //   [0 .. 2048)     HTTP request buffer
 //   [2048 .. 4096)  HTTP response / file body buffer
 //   [4096 .. 4608)  HTTP headers / log formatting buffer
-//   [8192 .. 16384) DSOS wire scratch (8 KiB)
+//   [8192 .. 16384) Cellaris wire scratch (8 KiB)
 const OFF_REQ: usize = 0;
 const OFF_BODY: usize = 2048;
 const OFF_HDR: usize = 4096;
@@ -86,7 +86,7 @@ function sendHttpResponse(
   pos += writeU64Dec(hdrBuf + <usize>pos, <u64>bodyLen);
   pos += writeAscii(
     hdrBuf + <usize>pos,
-    "\r\nConnection: close\r\nX-Powered-By: DSOS-AssemblyScript\r\n\r\n"
+    "\r\nConnection: close\r\nX-Powered-By: Cellaris-AssemblyScript\r\n\r\n"
   );
   uniSend(gUniCap, conn, hdrBuf, pos, scratch);
   if (bodyLen > 0) {
@@ -232,7 +232,7 @@ export function _start(): i32 {
   let hostLen = writeAscii(hostBuf, "127.0.0.1");
   let port: u16 = 8080;
   let maxRequests: u32 = 0;
-  gTitleLen = writeAscii(gTitlePtr, "DSOS AssemblyScript HTTP Server");
+  gTitleLen = writeAscii(gTitlePtr, "Cellaris AssemblyScript HTTP Server");
   gScopeLen = writeAscii(gScopePtr, "default.");
 
   // Load scoped config from UCI v1 if granted
@@ -289,7 +289,7 @@ export function _start(): i32 {
         hpos += gTitleLen;
         hpos += writeAscii(
           logBuf + <usize>hpos,
-          "</h1><p>Served from TypeScript (AssemblyScript) inside DSOS Wasm Sandbox (UNI + UFSI + UCI + UTI).</p></body></html>\n"
+          "</h1><p>Served from TypeScript (AssemblyScript) inside Cellaris Wasm Sandbox (UNI + UFSI + UCI + UTI).</p></body></html>\n"
         );
         ufsiWrite(gUfsiCap, fh, 0, logBuf, hpos, mainScratch);
         ufsiClose(gUfsiCap, fh, mainScratch);

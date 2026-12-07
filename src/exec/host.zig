@@ -1,7 +1,7 @@
-//! Layer E — DSOS Guest Host Environment & Capability ABI (engine-agnostic).
+//! Layer E — Cellaris Guest Host Environment & Capability ABI (engine-agnostic).
 //!
 //! Defines the ONLY interface through which untrusted guest programs (Wasm
-//! modules today, custom DSOS bytecode tomorrow) can interact with the system.
+//! modules today, custom Cellaris bytecode tomorrow) can interact with the system.
 //!
 //! Security properties:
 //! * Guests cannot open sockets, files, or issue OS syscalls.
@@ -16,9 +16,9 @@ const wire = @import("../protocols/core/wire.zig");
 const outcome_mod = @import("../protocols/core/outcome.zig");
 const client_rt = if (pal.is_hosted) @import("../runtime/client.zig") else struct {};
 
-pub const host_module_name = "dsos";
+pub const host_module_name = "cellaris";
 
-/// Negative status codes returned by DSOS hostcalls. `0` means success.
+/// Negative status codes returned by Cellaris hostcalls. `0` means success.
 pub const AbiStatus = enum(i32) {
     ok = 0,
     invalid_cap = -1,
@@ -41,7 +41,7 @@ pub const OutcomeKind = enum(u32) {
     outcome_unknown = 2,
 };
 
-/// Canonical state values returned by `dsos.poll` (non-negative).
+/// Canonical state values returned by `cellaris.poll` (non-negative).
 pub const PollState = enum(i32) {
     pending_submission = 1,
     submitted = 2,
@@ -65,8 +65,8 @@ pub const PollState = enum(i32) {
     }
 };
 
-/// Complete set of host functions exported under module `"dsos"`.
-/// No other host imports are permitted by the DSOS loader.
+/// Complete set of host functions exported under module `"cellaris"`.
+/// No other host imports are permitted by the Cellaris loader.
 pub const HostFn = enum(u8) {
     cap_count,
     cap_info,
@@ -109,7 +109,7 @@ pub const HostFn = enum(u8) {
 };
 
 /// Type-erased in-process service endpoint (SIP-style local dispatch without sockets).
-/// Allows guests to talk to in-process DSOS services through the exact same
+/// Allows guests to talk to in-process Cellaris services through the exact same
 /// wire payload and capability semantics as Unix/TCP connections.
 pub const LocalEndpoint = struct {
     pub const DispatchFn = *const fn (ctx: *anyopaque, opcode: u16, payload: []const u8, out: []u8) wire.DispatchResult;
@@ -336,12 +336,12 @@ pub const Host = struct {
         return guest_mem[start..][0..size];
     }
 
-    /// `dsos.cap_count() -> i32`
+    /// `cellaris.cap_count() -> i32`
     pub fn capCount(self: *const Host) i32 {
         return @intCast(self.caps.items.len);
     }
 
-    /// `dsos.cap_info(cap_id: i32, out_ptr: i32) -> i32`
+    /// `cellaris.cap_info(cap_id: i32, out_ptr: i32) -> i32`
     /// Writes 8 bytes: `[interface_id: u16, interface_version: u16, reserved: u32]` (little-endian).
     pub fn capInfo(self: *Host, guest_mem: []u8, cap_id: i32, out_ptr: i32) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
@@ -352,7 +352,7 @@ pub const Host = struct {
         return @intFromEnum(AbiStatus.ok);
     }
 
-    /// `dsos.submit(cap_id: i32, opcode: i32, req_ptr: i32, req_len: i32, out_op_id_ptr: i32) -> i32`
+    /// `cellaris.submit(cap_id: i32, opcode: i32, req_ptr: i32, req_len: i32, out_op_id_ptr: i32) -> i32`
     pub fn submit(
         self: *Host,
         guest_mem: []u8,
@@ -385,7 +385,7 @@ pub const Host = struct {
         return @intFromEnum(AbiStatus.ok);
     }
 
-    /// `dsos.poll(cap_id: i32, op_id: i64) -> i32`
+    /// `cellaris.poll(cap_id: i32, op_id: i64) -> i32`
     pub fn poll(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const op_id: wire.OperationId = @bitCast(op_id_raw);
@@ -526,7 +526,7 @@ pub const Host = struct {
         return @intFromEnum(AbiStatus.ok);
     }
 
-    /// `dsos.wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: i32, out_buf_cap: i32, out_meta_ptr: i32) -> i32`
+    /// `cellaris.wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: i32, out_buf_cap: i32, out_meta_ptr: i32) -> i32`
     pub fn wait(
         self: *Host,
         guest_mem: []u8,
@@ -585,7 +585,7 @@ pub const Host = struct {
         };
     }
 
-    /// `dsos.wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) -> i32`
+    /// `cellaris.wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) -> i32`
     pub fn waitAny(self: *Host, guest_mem: []u8, cap_id: i32, timeout_ms: i64, out_op_id_ptr: i32) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const out_id = sliceGuest(guest_mem, out_op_id_ptr, 8) orelse return @intFromEnum(AbiStatus.invalid_memory);
@@ -625,7 +625,7 @@ pub const Host = struct {
         return @intFromEnum(AbiStatus.ok);
     }
 
-    /// `dsos.abandon(cap_id: i32, op_id: i64) -> i32`
+    /// `cellaris.abandon(cap_id: i32, op_id: i64) -> i32`
     pub fn abandon(self: *Host, cap_id: i32, op_id_raw: i64) i32 {
         const cap = self.getCap(cap_id) orelse return @intFromEnum(AbiStatus.invalid_cap);
         const op_id: wire.OperationId = @bitCast(op_id_raw);
@@ -644,7 +644,7 @@ pub const Host = struct {
         return @intFromEnum(AbiStatus.ok);
     }
 
-    /// `dsos.log(ptr: i32, len: i32) -> i32`
+    /// `cellaris.log(ptr: i32, len: i32) -> i32`
     pub fn logMsg(self: *Host, guest_mem: []u8, ptr: i32, len: i32) i32 {
         if (!self.options.log_enabled) return @intFromEnum(AbiStatus.log_disabled);
         const msg = sliceGuest(guest_mem, ptr, len) orelse return @intFromEnum(AbiStatus.invalid_memory);

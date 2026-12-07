@@ -1,4 +1,4 @@
-//! Sandboxed DSOS WebAssembly guest exercising Go-style goroutines via UTI v1.
+//! Sandboxed Cellaris WebAssembly guest exercising Go-style goroutines via UTI v1.
 //!
 //! Demonstrates inside a single `wasm32-freestanding` binary:
 //!   1. `selfId()` and `spawn()` with isolated per-goroutine shadow stacks.
@@ -9,15 +9,15 @@
 //!   5. Fuel-quantum preemption: a CPU-heavy goroutine without `yield()` is
 //!      preempted fairly so sibling goroutines complete without starvation.
 const std = @import("std");
-const dsos = @import("dsos_guest");
-const uti = dsos.uti;
+const cellaris = @import("cellaris_guest");
+const uti = cellaris.uti;
 
-var g_uti: dsos.UtiClient = undefined;
+var g_uti: cellaris.UtiClient = undefined;
 var g_preempt_seen: u32 = 0;
 
 export fn _start() callconv(.c) i32 {
     run() catch |err| {
-        dsos.logFmt("uti guest error: {s}", .{@errorName(err)});
+        cellaris.logFmt("uti guest error: {s}", .{@errorName(err)});
         return 1;
     };
     return 0;
@@ -26,7 +26,7 @@ export fn _start() callconv(.c) i32 {
 fn rendezvousProducer(chan_raw: u64) callconv(.c) i64 {
     const ch: uti.ChanHandle = @enumFromInt(chan_raw);
     const my_id = g_uti.selfId() catch return -1;
-    dsos.logFmt("  [g={d}] rendezvous producer starting", .{my_id});
+    cellaris.logFmt("  [g={d}] rendezvous producer starting", .{my_id});
     g_uti.chanSend(ch, "msg-1") catch return -2;
     g_uti.chanSend(ch, "msg-2") catch return -3;
     g_uti.chanSend(ch, "msg-3") catch return -4;
@@ -81,16 +81,16 @@ fn nimbleWorker(done_chan_raw: u64) callconv(.c) i64 {
 }
 
 fn run() !void {
-    dsos.logStr("UTI goroutine Wasm guest starting...");
+    cellaris.logStr("UTI goroutine Wasm guest starting...");
 
-    g_uti = dsos.UtiClient.discover() orelse {
-        dsos.logStr("No UTI v1 capability granted!");
+    g_uti = cellaris.UtiClient.discover() orelse {
+        cellaris.logStr("No UTI v1 capability granted!");
         return error.AbiFailed;
     };
 
     const main_id = try g_uti.selfId();
     if (main_id != 1) return error.ProtocolError;
-    dsos.logFmt("1. Main goroutine id={d}", .{main_id});
+    cellaris.logFmt("1. Main goroutine id={d}", .{main_id});
 
     // 2. Unbuffered channel rendezvous (capacity = 0)
     const rch = try g_uti.chanCreate(0);
@@ -106,7 +106,7 @@ fn run() !void {
 
     const prod_ret = try g_uti.join(prod_gid);
     if (prod_ret != 300) return error.ProtocolError;
-    dsos.logFmt("2. Unbuffered rendezvous OK (3 msgs, join={d})", .{prod_ret});
+    cellaris.logFmt("2. Unbuffered rendezvous OK (3 msgs, join={d})", .{prod_ret});
 
     // 3. Buffered channel fan-in + close + drain
     const bch = try g_uti.chanCreate(4);
@@ -127,7 +127,7 @@ fn run() !void {
     } else |err| {
         if (err != error.ChannelClosed) return err;
     }
-    dsos.logFmt("3. Buffered fan-in & close drain OK ({d} msgs)", .{drained});
+    cellaris.logFmt("3. Buffered fan-in & close drain OK ({d} msgs)", .{drained});
 
     // 4. Go-style select (non-blocking default + blocking timer race)
     const ch_slow = try g_uti.chanCreate(0);
@@ -151,7 +151,7 @@ fn run() !void {
 
     _ = try g_uti.join(g_slow);
     _ = try g_uti.join(g_fast);
-    dsos.logStr("4. Go select (default + blocking fast/slow) OK");
+    cellaris.logStr("4. Go select (default + blocking fast/slow) OK");
 
     // 5. Fuel-quantum preemption: CPU hog vs nimble sibling
     const pch = try g_uti.chanCreate(2);
@@ -166,6 +166,6 @@ fn run() !void {
     _ = try g_uti.join(g_hog);
     const n_ret = try g_uti.join(g_nimble);
     if (n_ret != 77 or g_preempt_seen != 1) return error.ProtocolError;
-    dsos.logStr("5. Fuel-quantum preemption verified (nimble finished ahead of CPU hog)!");
-    dsos.logStr("UTI goroutine Wasm guest completed successfully!");
+    cellaris.logStr("5. Fuel-quantum preemption verified (nimble finished ahead of CPU hog)!");
+    cellaris.logStr("UTI goroutine Wasm guest completed successfully!");
 }

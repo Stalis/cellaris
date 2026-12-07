@@ -1,8 +1,8 @@
-# DSOS Interface Specifications — UFSI v1
+# Cellaris Interface Specifications — UFSI v1
 
 ## 1. Overview
 
-**UFSI** (Unified FileSystem Interface) is the filesystem protocol of DSOS:
+**UFSI** (Unified FileSystem Interface) is the filesystem protocol of Cellaris:
 - Interface ID: `1`
 - Protocol Version: `1`
 - Max inline I/O chunk: `32,768` bytes (32 KiB)

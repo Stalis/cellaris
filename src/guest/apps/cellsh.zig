@@ -1,36 +1,36 @@
-//! DSOS Service Shell (`dsh.wasm`) — Sandboxed WebAssembly Shell via UConI v1.
+//! Cellaris Service Shell (`cellsh.wasm`) — Sandboxed WebAssembly Shell via UConI v1.
 //!
 //! Runs as a normal kernel-managed Wasm service with zero POSIX/WASI access.
-//! Interacts strictly via granted DSOS capabilities:
+//! Interacts strictly via granted Cellaris capabilities:
 //!   * UConI v1 — interactive console input/output
 //!   * UPI v1   — spawn/list/wait/stop/logs for all kernel & Wasm services
 //!   * UFSI v1  — file inspection/reading/writing
 //!   * UCI v1   — key-value configuration management
 const std = @import("std");
-const dsos = @import("dsos_guest");
-const wire = dsos.wire;
-const auth = dsos.auth;
-const upi = dsos.upi;
+const cellaris = @import("cellaris_guest");
+const wire = cellaris.wire;
+const auth = cellaris.auth;
+const upi = cellaris.upi;
 
-var g_con: dsos.UConIClient = undefined;
-var g_upi: ?dsos.UpiClient = null;
-var g_ufsi: ?dsos.UfsiClient = null;
-var g_uci: ?dsos.UciClient = null;
+var g_con: cellaris.UConIClient = undefined;
+var g_upi: ?cellaris.UpiClient = null;
+var g_ufsi: ?cellaris.UfsiClient = null;
+var g_uci: ?cellaris.UciClient = null;
 
 export fn _start() callconv(.c) i32 {
-    g_con = dsos.UConIClient.discover() orelse {
-        dsos.logStr("dsh: no UConI v1 capability granted!");
+    g_con = cellaris.UConIClient.discover() orelse {
+        cellaris.logStr("cellsh: no UConI v1 capability granted!");
         return 1;
     };
-    g_upi = dsos.UpiClient.discover();
-    g_ufsi = dsos.UfsiClient.discover();
-    g_uci = dsos.UciClient.discover();
+    g_upi = cellaris.UpiClient.discover();
+    g_ufsi = cellaris.UfsiClient.discover();
+    g_uci = cellaris.UciClient.discover();
 
-    g_con.write("DSOS Service Shell (dsh.wasm) — type 'help' for commands.\n") catch return 1;
+    g_con.write("Cellaris Service Shell (cellsh.wasm) — type 'help' for commands.\n") catch return 1;
 
     var line_buf: [1024]u8 = undefined;
     while (true) {
-        g_con.write("dsh> ") catch break;
+        g_con.write("cellaris> ") catch break;
         const line_opt = g_con.readLine(&line_buf) catch break;
         const raw = line_opt orelse break;
         const line = std.mem.trim(u8, raw, " \t");
@@ -124,7 +124,7 @@ fn cmdHelp() void {
         \\Commands:
         \\  svc <subcmd> ...                        Manage services & declarative units (see 'svc help')
         \\  ps                                      Shortcut for 'svc list'
-        \\  caps                                    List granted DSOS capabilities
+        \\  caps                                    List granted Cellaris capabilities
         \\  ls [prefix]                             List files in UFSI (UFSI.LIST)
         \\  cat <path>                              Print file contents from UFSI
         \\  stat <path>                             Stat file in UFSI
@@ -134,14 +134,14 @@ fn cmdHelp() void {
         \\  mv <src> <dst>                          Rename file (UFSI.RENAME)
         \\  rm <path>                               Remove file (UFSI.REMOVE)
         \\  cfg get|set|del|list ...                Manage UCI key-value config
-        \\  exit|quit                               Exit dsh
+        \\  exit|quit                               Exit cellsh
         \\
     ) catch {};
 }
 
 fn svcHelp() void {
     g_con.write(
-        \\svc — DSOS Service Manager (systemctl-style, backed by UPI v1 + UCI v1)
+        \\svc — Cellaris Service Manager (systemctl-style, backed by UPI v1 + UCI v1)
         \\  svc list | ls                           List all kernel & Wasm services
         \\  svc status <name|sid>                   Show detailed status, metrics & recent logs
         \\  svc run <mod> [--as <name>] [--daemon]  Spawn new service directly from a .wasm binary
@@ -197,17 +197,17 @@ fn cmdSvc(args: [][]const u8) void {
 }
 
 fn cmdCaps() void {
-    const count = dsos.abi.cap_count();
+    const count = cellaris.abi.cap_count();
     g_con.printFmt("Granted capabilities ({d}):\n", .{count});
     var id: i32 = 1;
     while (id <= count) : (id += 1) {
-        if (dsos.getCapInfo(id)) |info| {
+        if (cellaris.getCapInfo(id)) |info| {
             g_con.printFmt("  cap {d}: {s}/v{d}\n", .{ id, ifaceName(info.interface), info.version });
         }
     }
 }
 
-fn resolveServiceId(proc: dsos.UpiClient, target: []const u8) ?upi.ServiceId {
+fn resolveServiceId(proc: cellaris.UpiClient, target: []const u8) ?upi.ServiceId {
     if (std.fmt.parseInt(u64, target, 10)) |num| {
         return if (num > 0) num else null;
     } else |_| {}
@@ -358,7 +358,7 @@ fn defaultNameFromModule(mod_path: []const u8) []const u8 {
     return trimmed;
 }
 
-fn waitAndReport(proc: dsos.UpiClient, sid: upi.ServiceId) void {
+fn waitAndReport(proc: cellaris.UpiClient, sid: upi.ServiceId) void {
     const res = proc.wait(sid) catch |err| {
         g_con.printFmt("wait failed: {s}\n", .{@errorName(err)});
         return;

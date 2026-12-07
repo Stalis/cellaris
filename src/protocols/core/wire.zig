@@ -3,7 +3,7 @@
 //! Wire format (all integers little-endian, fixed 40-byte header):
 //!
 //!   off len field
-//!     0   4 magic "DSOS"
+//!     0   4 magic "CLRS"
 //!     4   1 protocol_version (= 1)
 //!     5   1 category (Category)
 //!     6   2 interface id (InterfaceId)
@@ -20,7 +20,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-pub const magic = "DSOS";
+pub const magic = "CLRS";
 pub const protocol_version: u8 = 1;
 pub const header_len = 40;
 /// Hard upper bound for any payload. Receivers reject larger frames before

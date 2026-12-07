@@ -25,7 +25,7 @@ const net = Io.net;
 const wire = @import("../protocols/core/wire.zig");
 const auth = @import("../protocols/core/auth.zig");
 const transport = @import("../transports/transport.zig");
-const log = std.log.scoped(.dsos_server);
+const log = std.log.scoped(.cellaris_server);
 
 pub const Options = struct {
     workers: u16 = 4,

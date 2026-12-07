@@ -1,18 +1,18 @@
-//! Layer E — Resumable, sandboxed WebAssembly interpreter for DSOS.
+//! Layer E — Resumable, sandboxed WebAssembly interpreter for Cellaris.
 //!
 //! Uses an explicit `CallFrame` stack (`Fiber`) with NO host recursion so
 //! multiple Go-style goroutines can execute concurrently via fuel-quantum
-//! preemption (`step(fiber, quantum)`) and non-blocking `dsos.wait` parking.
+//! preemption (`step(fiber, quantum)`) and non-blocking `cellaris.wait` parking.
 //!
 //! Safety guarantees:
 //! * Fuel-based instruction metering (`OutOfFuel` trap on infinite loops / DoS).
 //! * Bounded linear memory (`max_memory_pages`), call depth, and value stack.
 //! * Per-goroutine shadow stack isolation (saves/restores `__stack_pointer`
 //!   global across context switches).
-//! * Strict DSOS Host ABI bindings: the ONLY external calls a guest can ever
-//!   make are the 8 functions in `dsos_host.HostFn`.
+//! * Strict Cellaris Host ABI bindings: the ONLY external calls a guest can ever
+//!   make are the 8 functions in `exec_host.HostFn`.
 const std = @import("std");
-const dsos_host = @import("../host.zig");
+const exec_host = @import("../host.zig");
 const wasm_mod = @import("module.zig");
 
 pub const Value = u64;
@@ -93,7 +93,7 @@ pub const BlockedCall = union(enum) {
 pub const StepOutcome = union(enum) {
     /// Fuel quantum exhausted; fiber remains runnable.
     yielded,
-    /// Fiber called `dsos.wait` / `dsos.wait_any` on a pending async operation.
+    /// Fiber called `cellaris.wait` / `cellaris.wait_any` on a pending async operation.
     blocked: BlockedCall,
     /// Entry function returned cleanly.
     exited: i64,
@@ -134,7 +134,7 @@ pub const Fiber = struct {
 pub const Instance = struct {
     gpa: std.mem.Allocator,
     mod: *const wasm_mod.Module,
-    host: *dsos_host.Host,
+    host: *exec_host.Host,
     options: RunOptions,
 
     memory: std.ArrayListUnmanaged(u8) = .empty,
@@ -153,7 +153,7 @@ pub const Instance = struct {
     pub fn init(
         gpa: std.mem.Allocator,
         mod: *const wasm_mod.Module,
-        host: *dsos_host.Host,
+        host: *exec_host.Host,
         options: RunOptions,
     ) TrapError!Instance {
         var inst: Instance = .{
@@ -354,7 +354,7 @@ pub const Instance = struct {
         }
     }
 
-    /// Convenience entrypoint for DSOS guest modules exporting `_start() -> i32` or `_start() -> ()`.
+    /// Convenience entrypoint for Cellaris guest modules exporting `_start() -> i32` or `_start() -> ()`.
     pub fn runStart(self: *Instance) TrapError!i32 {
         const func_idx = self.mod.findExport("_start", .func) orelse return error.ExportNotFound;
         const ft = self.mod.funcType(func_idx) orelse return error.ExportNotFound;
@@ -1105,7 +1105,7 @@ pub const Instance = struct {
         }
     }
 
-    fn invokeHost(self: *Instance, fiber: *Fiber, f: dsos_host.HostFn, allow_block: bool) TrapError!?BlockedCall {
+    fn invokeHost(self: *Instance, fiber: *Fiber, f: exec_host.HostFn, allow_block: bool) TrapError!?BlockedCall {
         const mem = self.memory.items;
         switch (f) {
             .cap_count => {

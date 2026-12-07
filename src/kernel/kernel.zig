@@ -1,6 +1,6 @@
-//! DSOS Kernel Core — Unified Service & Process Manager (Freestanding-Ready).
+//! Cellaris Kernel Core — Unified Service & Process Manager (Freestanding-Ready).
 //!
-//! There is NO separate initd/systemd in DSOS: the kernel itself owns the
+//! There is NO separate initd/systemd in Cellaris: the kernel itself owns the
 //! service registry, capability minting, per-service memory quotas, built-in
 //! system facilities (UFSI, UCI, UNI, UPI, UConI), and the single-loop
 //! cooperative + fuel-preemptive execution of every Wasm service.
@@ -43,7 +43,7 @@ const quota_mod = @import("quota.zig");
 
 pub const KernelOptions = struct {
     /// Master HMAC secret for internal kernel capability minting.
-    cluster_secret: []const u8 = "dsos-kernel-master-secret",
+    cluster_secret: []const u8 = "cellaris-kernel-master-secret",
     default_quantum: u64 = 4096,
     default_oneshot_fuel: u64 = 50_000_000,
     /// Per-service memory quota (UMI foundation) enforced via `QuotaAllocator`.

@@ -8,7 +8,7 @@
 //!   (open handles continue reading/writing until closed; storage is freed when
 //!   the last reference drops).
 //! * Optional per-session `auth.Principal` capability enforcement (rights + path
-//!   prefix scope) used by the DSOS Kernel Service Manager.
+//!   prefix scope) used by the Cellaris Kernel Service Manager.
 const std = @import("std");
 const pal = @import("../../pal/pal.zig");
 const wire = @import("../../protocols/core/wire.zig");

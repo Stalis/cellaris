@@ -1,15 +1,15 @@
 const std = @import("std");
-const dsos = @import("dsos");
-const transport = dsos.transport;
-const server_rt = dsos.server_rt;
-const ramfs = dsos.ramfs;
-const ufsi = dsos.ufsi;
-const ufsi_client = dsos.ufsi_client;
+const cellaris = @import("cellaris");
+const transport = cellaris.transport;
+const server_rt = cellaris.server_rt;
+const ramfs = cellaris.ramfs;
+const ufsi = cellaris.ufsi;
+const ufsi_client = cellaris.ufsi_client;
 
 fn randomTempSocket(io: std.Io, buf: []u8) ![]const u8 {
     var rand: u64 = 0;
     io.random(std.mem.asBytes(&rand));
-    return std.fmt.bufPrint(buf, "/tmp/dsos-ufsifs-{x}.sock", .{rand});
+    return std.fmt.bufPrint(buf, "/tmp/cellaris-ufsifs-{x}.sock", .{rand});
 }
 
 test "ufsi: end-to-end open, write, read, close, stat, invalid handle, concurrent clients" {
@@ -44,13 +44,13 @@ test "ufsi: end-to-end open, write, read, close, stat, invalid handle, concurren
 
     // 3. Create and write from c1
     const h1 = try c1.open("/file.txt", .read_write, .{ .create = true }, .none);
-    const written = try c1.writeChunk(h1, 0, "Hello, DSOS world!", .none);
-    try std.testing.expectEqual(@as(u32, 18), written);
+    const written = try c1.writeChunk(h1, 0, "Hello, Cellaris world!", .none);
+    try std.testing.expectEqual(@as(u32, 22), written);
 
     // 4. Stat now exists with correct size
     const st1 = try c2.stat("/file.txt", .none);
     try std.testing.expect(st1.exists);
-    try std.testing.expectEqual(@as(u64, 18), st1.size);
+    try std.testing.expectEqual(@as(u64, 22), st1.size);
 
     // 5. Open from c2, read in two chunks
     const h2 = try c2.open("/file.txt", .read, .{}, .none);
@@ -60,12 +60,12 @@ test "ufsi: end-to-end open, write, read, close, stat, invalid handle, concurren
     try std.testing.expect(!r1.eof);
 
     const r2 = try c2.readChunk(h2, 7, &chunk, .none);
-    try std.testing.expectEqualStrings("DSOS wo", chunk[0..r2.len]);
+    try std.testing.expectEqualStrings("Cellari", chunk[0..r2.len]);
     try std.testing.expect(!r2.eof);
 
     var rest_buf: [16]u8 = undefined;
     const r3 = try c2.readChunk(h2, 14, &rest_buf, .none);
-    try std.testing.expectEqualStrings("rld!", rest_buf[0..r3.len]);
+    try std.testing.expectEqualStrings("s world!", rest_buf[0..r3.len]);
     try std.testing.expect(r3.eof);
 
     // 6. Read beyond EOF returns 0 bytes and eof=true
@@ -76,7 +76,7 @@ test "ufsi: end-to-end open, write, read, close, stat, invalid handle, concurren
     // 7. Whole-file helper
     const whole = try c1.readFile(gpa, "/file.txt", 1024, .none);
     defer gpa.free(whole);
-    try std.testing.expectEqualStrings("Hello, DSOS world!", whole);
+    try std.testing.expectEqualStrings("Hello, Cellaris world!", whole);
 
     // 8. Close handle
     try c1.closeHandle(h1, .none);

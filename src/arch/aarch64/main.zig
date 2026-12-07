@@ -1,12 +1,12 @@
-//! DSOS Bare-Metal `aarch64` Kernel Entry Point (QEMU `virt`).
+//! Cellaris Bare-Metal `aarch64` Kernel Entry Point (QEMU `virt`).
 //!
 //! Boots directly from EL1 with ZERO host OS dependencies:
 //!   1. Initializes PL011 UART0 (`0x0900_0000`) and ARM Generic Timer (`CNTPCT_EL0`).
 //!   2. Initializes a 32 MiB coalescing `KernelHeap` at `__heap_start`.
-//!   3. Starts the freestanding DSOS `Kernel` Service Manager (`UFSI`, `UCI`, `UTI`, `UPI`, `UConI`).
-//!   4. Installs embedded Wasm guest modules (`/dsh.wasm`, `/ufsi-app.wasm`, `/uci-app.wasm`,
+//!   3. Starts the freestanding Cellaris `Kernel` Service Manager (`UFSI`, `UCI`, `UTI`, `UPI`, `UConI`).
+//!   4. Installs embedded Wasm guest modules (`/cellsh.wasm`, `/ufsi-app.wasm`, `/uci-app.wasm`,
 //!      `/uti-app.wasm`, `/upi-app.wasm`, `/rogue-app.wasm`) into kernel `RamFs`.
-//!   5. Spawns `/dsh.wasm` wired to PL011 UART via `UConI v1` and drives the single-loop
+//!   5. Spawns `/cellsh.wasm` wired to PL011 UART via `UConI v1` and drives the single-loop
 //!      `Kernel.step()` scheduler until the shell exits, then powers off cleanly via PSCI.
 const std = @import("std");
 const core = @import("kernel_core");
@@ -24,7 +24,7 @@ extern const __heap_start: u8;
 const heap_size_bytes: usize = 32 * 1024 * 1024;
 
 // Embedded freshly-built Wasm guest modules (provided by build.zig anonymous imports)
-const dsh_wasm = @embedFile("dsh.wasm");
+const cellsh_wasm = @embedFile("cellsh.wasm");
 const ufsi_app_wasm = @embedFile("ufsi-app.wasm");
 const uci_app_wasm = @embedFile("uci-app.wasm");
 const uti_app_wasm = @embedFile("uti-app.wasm");
@@ -34,7 +34,7 @@ const rogue_app_wasm = @embedFile("rogue-app.wasm");
 pub const panic = std.debug.FullPanic(kernelPanic);
 
 fn kernelPanic(msg: []const u8, ret_addr: ?usize) noreturn {
-    uart.writeAll("\n[DSOS KERNEL PANIC] ");
+    uart.writeAll("\n[CELLARIS KERNEL PANIC] ");
     uart.writeAll(msg);
     if (ret_addr) |ra| {
         uart.print(" (ret=0x{x})", .{ra});
@@ -45,7 +45,7 @@ fn kernelPanic(msg: []const u8, ret_addr: ?usize) noreturn {
 
 export fn archExceptionHandler(kind: u64, esr: u64, elr: u64, far: u64) noreturn {
     uart.print(
-        "\n[DSOS EXCEPTION] vec={d} ESR_EL1=0x{x} ELR_EL1=0x{x} FAR_EL1=0x{x}\n",
+        "\n[CELLARIS EXCEPTION] vec={d} ESR_EL1=0x{x} ELR_EL1=0x{x} FAR_EL1=0x{x}\n",
         .{ kind, esr, elr, far },
     );
     psci.systemOff();
@@ -62,7 +62,7 @@ export fn kmain() noreturn {
 
     uart.print(
         "========================================\n" ++
-            " DSOS Bare-Metal Kernel (aarch64-virt)\n" ++
+            " Cellaris Bare-Metal Kernel (aarch64-virt)\n" ++
             " Timer: {d} Hz | Heap: {d} MiB @ 0x{x}\n" ++
             "========================================\n",
         .{ timer.frequencyHz(), heap_size_bytes / (1024 * 1024), heap_base_addr },
@@ -94,7 +94,7 @@ fn bootAndRun(gpa: std.mem.Allocator, _: *heap_mod.KernelHeap) !void {
 
     // Populate RamFs with embedded Wasm service binaries
     const boot_modules = [_]struct { path: []const u8, bytes: []const u8 }{
-        .{ .path = "/dsh.wasm", .bytes = dsh_wasm },
+        .{ .path = "/cellsh.wasm", .bytes = cellsh_wasm },
         .{ .path = "/ufsi-app.wasm", .bytes = ufsi_app_wasm },
         .{ .path = "/uci-app.wasm", .bytes = uci_app_wasm },
         .{ .path = "/uti-app.wasm", .bytes = uti_app_wasm },
@@ -117,16 +117,16 @@ fn bootAndRun(gpa: std.mem.Allocator, _: *heap_mod.KernelHeap) !void {
 
     const auto_started = try kern.startEnabledUnits();
     uart.print(
-        "[kernel] installed {d} Wasm modules into RamFs (autostart units={d}); launching /dsh.wasm...\n",
+        "[kernel] installed {d} Wasm modules into RamFs (autostart units={d}); launching /cellsh.wasm...\n",
         .{ boot_modules.len, auto_started },
     );
 
-    const dsh_sid = try kern.spawnService(.{
+    const cellsh_sid = try kern.spawnService(.{
         .kind = .daemon,
         .restart_policy = .never,
         .fuel = 0,
-        .name = "dsh",
-        .module_path = "/dsh.wasm",
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
         .grants = &.{
             .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
             .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
@@ -135,6 +135,6 @@ fn bootAndRun(gpa: std.mem.Allocator, _: *heap_mod.KernelHeap) !void {
         },
     });
 
-    _ = try kern.waitService(dsh_sid);
+    _ = try kern.waitService(cellsh_sid);
     kern.shutdown();
 }

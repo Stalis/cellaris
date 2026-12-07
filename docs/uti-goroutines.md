@@ -1,8 +1,8 @@
-# DSOS UTI v1 — Go-Style Goroutines & Deterministic Scheduler
+# Cellaris UTI v1 — Go-Style Goroutines & Deterministic Scheduler
 
 ## 1. Architecture Overview
 
-DSOS implements a **Go-inspired goroutine concurrency model** on top of the resumable WebAssembly VM (`src/exec/wasm/vm.zig`) and the standard `"dsos"` Host ABI (`src/exec/host.zig`) — requiring **zero new host syscalls**.
+Cellaris implements a **Go-inspired goroutine concurrency model** on top of the resumable WebAssembly VM (`src/exec/wasm/vm.zig`) and the standard `"cellaris"` Host ABI (`src/exec/host.zig`) — requiring **zero new host syscalls**.
 
 Key design pillars:
 1. **Resumable Fibers (No Host Stack Recursion)**:
@@ -10,7 +10,7 @@ Key design pillars:
    - On every context switch, the scheduler saves and restores the Wasm `__stack_pointer` global (`global[0]`), enabling multiple goroutines inside a single Zig-compiled `.wasm` module to safely maintain independent call stacks while sharing linear memory.
 2. **Deterministic Single-Threaded Preemptive Scheduler (`src/exec/scheduler.zig`)**:
    - **Fuel-quantum preemption**: Each goroutine executes up to `quantum` Wasm instructions per turn (default `4096`) via `Instance.step(&fiber, quantum, false)` before yielding to the back of `run_queue`. Tight CPU loops cannot starve peer goroutines.
-   - **Non-blocking `dsos.wait` / `dsos.wait_any`**: Pending operations park the goroutine without blocking an OS thread; completions wake the goroutine cleanly at the exact next Wasm instruction.
+   - **Non-blocking `cellaris.wait` / `cellaris.wait_any`**: Pending operations park the goroutine without blocking an OS thread; completions wake the goroutine cleanly at the exact next Wasm instruction.
    - **Deadlock detection**: Just like Go, if `run_queue` is empty, no timers or external I/O ops remain, and `main` (`gid = 1`) is still parked, the scheduler returns `error.Deadlock`.
    - **Ready for SMP & Bare-Metal**: Single-threaded deterministic mode maps 1-to-1 to a single-core bare-metal kernel (`M=1:N`) and is structured cleanly for future multi-core work-stealing (`M:N`).
 
@@ -33,5 +33,5 @@ Key design pillars:
 
 ```sh
 zig build
-./zig-out/bin/dsos-exec ./zig-out/bin/uti-app.wasm
+./zig-out/bin/cellaris-exec ./zig-out/bin/uti-app.wasm
 ```

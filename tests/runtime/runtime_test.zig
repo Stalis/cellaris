@@ -1,17 +1,17 @@
 const std = @import("std");
-const dsos = @import("dsos");
-const wire = dsos.wire;
-const transport = dsos.transport;
-const client_rt = dsos.client_rt;
-const server_rt = dsos.server_rt;
-const ramfs = dsos.ramfs;
-const ufsi = dsos.ufsi;
-const ufsi_client = dsos.ufsi_client;
+const cellaris = @import("cellaris");
+const wire = cellaris.wire;
+const transport = cellaris.transport;
+const client_rt = cellaris.client_rt;
+const server_rt = cellaris.server_rt;
+const ramfs = cellaris.ramfs;
+const ufsi = cellaris.ufsi;
+const ufsi_client = cellaris.ufsi_client;
 
 fn randomTempSocket(io: std.Io, buf: []u8) ![]const u8 {
     var rand: u64 = 0;
     io.random(std.mem.asBytes(&rand));
-    return std.fmt.bufPrint(buf, "/tmp/dsos-test-{x}.sock", .{rand});
+    return std.fmt.bufPrint(buf, "/tmp/cellaris-test-{x}.sock", .{rand});
 }
 
 test "runtime: concurrent operations with out-of-order completion" {

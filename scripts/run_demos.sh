@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end multi-process demonstration of the DSOS protocol architecture:
+# End-to-end multi-process demonstration of the Cellaris protocol architecture:
 # Demo A: Local filesystem over Unix domain socket
 # Demo B: Remote filesystem over TCP loopback
 # Demo C: Pipelined concurrent operations with out-of-order completions
@@ -14,7 +14,7 @@ if [[ ! -x "$BIN_DIR/ramfs-server" || ! -x "$BIN_DIR/ufsi-demo" ]]; then
     (cd "$ROOT_DIR" && zig build)
 fi
 
-TMP_SOCK="/tmp/dsos-demo-$$.sock"
+TMP_SOCK="/tmp/cellaris-demo-$$.sock"
 TCP_PORT=7171
 
 cleanup() {

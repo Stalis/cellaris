@@ -1,31 +1,31 @@
-//! DSOS Sandboxed WebAssembly Executor (`dsos-exec`).
+//! Cellaris Sandboxed WebAssembly Executor (`cellaris-exec`).
 //!
-//! Loads a `.wasm` binary, strictly verifies that it imports ONLY the DSOS
+//! Loads a `.wasm` binary, strictly verifies that it imports ONLY the Cellaris
 //! Host ABI (rejecting WASI, POSIX, or arbitrary host functions), mints
 //! scoped capability tokens for authenticated services (such as UCI), binds
 //! explicitly granted capabilities, and runs `_start`.
 //!
 //! Usage:
-//!   dsos-exec <module.wasm>
+//!   cellaris-exec <module.wasm>
 //!       [--cap ufsi=<uri>] [--cap uci=<uri>]
 //!       [--in-memory-ramfs] [--in-memory-kv]
 //!       [--subject <app>] [--scope <prefix>] [--rights <rwdla>]
 //!       [--auth-secret <secret>] [--fuel <N>]
 const std = @import("std");
 const Io = std.Io;
-const dsos = @import("service_kernel_project");
-const wire = dsos.wire;
-const auth = dsos.auth;
-const ufsi = dsos.ufsi;
-const uni = dsos.uni;
-const uci = dsos.uci;
-const transport = dsos.transport;
-const client_rt = dsos.client_rt;
-const ramfs = dsos.ramfs;
-const kvconfig = dsos.kvconfig;
-const netd = dsos.netd;
-const exec_host = dsos.exec_host;
-const wasm = dsos.wasm;
+const cellaris = @import("cellaris");
+const wire = cellaris.wire;
+const auth = cellaris.auth;
+const ufsi = cellaris.ufsi;
+const uni = cellaris.uni;
+const uci = cellaris.uci;
+const transport = cellaris.transport;
+const client_rt = cellaris.client_rt;
+const ramfs = cellaris.ramfs;
+const kvconfig = cellaris.kvconfig;
+const netd = cellaris.netd;
+const exec_host = cellaris.exec_host;
+const wasm = cellaris.wasm;
 
 const LocalRamFsCtx = struct {
     fs: *ramfs.RamFs,
@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2) {
         try out.print(
-            \\Usage: dsos-exec <module.wasm> [options]
+            \\Usage: cellaris-exec <module.wasm> [options]
             \\  --cap ufsi=<uri>       Grant UFSI v1 capability over Unix/TCP
             \\  --cap uci=<uri>        Grant authenticated UCI v1 capability over Unix/TCP
             \\  --in-memory-ramfs      Grant in-process RAMFS (UFSI v1) capability
@@ -70,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --subject <name>       Principal identity for minted tokens (default: app_alpha)
             \\  --scope <prefix>       Authorized key prefix (default: <subject>.)
             \\  --rights <rwdla>       Token rights bitmask (default: rwdl)
-            \\  --auth-secret <secret> Cluster secret used to sign tokens (default: dsos-dev-secret)
+            \\  --auth-secret <secret> Cluster secret used to sign tokens (default: cellaris-dev-secret)
             \\  --no-uti               Disable UTI v1 goroutine scheduler capability
             \\  --quantum <N>          Fuel quantum per goroutine turn (default: 4096)
             \\  --real-clock           Use real wall-clock sleep for UTI.SLEEP (default: virtual clock)
@@ -92,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     var subject: []const u8 = "app_alpha";
     var explicit_scope: ?[]const u8 = null;
     var rights_str: []const u8 = "rwdl";
-    var secret: []const u8 = "dsos-dev-secret";
+    var secret: []const u8 = "cellaris-dev-secret";
     var fuel: ?u64 = 50_000_000;
     var enable_uti = true;
     var quantum: u64 = 4096;
@@ -174,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
             .interface_version = ufsi.version,
             .target = .{ .connection = conn },
         });
-        try out.print("[dsos-exec] granted cap={d} -> UFSI v1 ({s})\n", .{ cap_id, uri });
+        try out.print("[cellaris-exec] granted cap={d} -> UFSI v1 ({s})\n", .{ cap_id, uri });
     }
     for (uci_uris.items) |uri| {
         const ep = try transport.Endpoint.parse(uri, 2);
@@ -194,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
             .interface_version = uci.version,
             .target = .{ .connection = conn },
         });
-        try out.print("[dsos-exec] granted cap={d} -> UCI v1 ({s}, subject={s}, scope={s})\n", .{
+        try out.print("[cellaris-exec] granted cap={d} -> UCI v1 ({s}, subject={s}, scope={s})\n", .{
             cap_id, uri, subject, scope,
         });
     }
@@ -220,7 +220,7 @@ pub fn main(init: std.process.Init) !void {
             .interface_version = ufsi.version,
             .target = .{ .local = &local_ramfs_ep.? },
         });
-        try out.print("[dsos-exec] granted cap={d} -> UFSI v1 (in-memory RAMFS)\n", .{cap_id});
+        try out.print("[cellaris-exec] granted cap={d} -> UFSI v1 (in-memory RAMFS)\n", .{cap_id});
     }
 
     // Optional in-process KvConfig capability (pre-seeded with another app's secret to demonstrate isolation)
@@ -262,7 +262,7 @@ pub fn main(init: std.process.Init) !void {
             .interface_version = uci.version,
             .target = .{ .local = &local_kv_ep.? },
         });
-        try out.print("[dsos-exec] granted cap={d} -> UCI v1 (in-memory KvConfig, subject={s}, scope={s})\n", .{
+        try out.print("[cellaris-exec] granted cap={d} -> UCI v1 (in-memory KvConfig, subject={s}, scope={s})\n", .{
             cap_id, subject, scope,
         });
     }
@@ -289,12 +289,12 @@ pub fn main(init: std.process.Init) !void {
             .interface_version = uni.version,
             .target = .{ .async_local = net_srv.?.asyncEndpoint() },
         });
-        try out.print("[dsos-exec] granted cap={d} -> UNI v1 (netd, subject={s}, scope={s})\n", .{
+        try out.print("[cellaris-exec] granted cap={d} -> UNI v1 (netd, subject={s}, scope={s})\n", .{
             cap_id, subject, nscope,
         });
     }
 
-    try out.print("[dsos-exec] verifying & executing {s} (fuel={?d}, uti={})...\n", .{ wasm_path, fuel, enable_uti });
+    try out.print("[cellaris-exec] verifying & executing {s} (fuel={?d}, uti={})...\n", .{ wasm_path, fuel, enable_uti });
     try out.flush();
 
     if (enable_uti) {
@@ -303,20 +303,20 @@ pub fn main(init: std.process.Init) !void {
             .virtual_clock = !real_clock,
             .io = io,
         }) catch |err| {
-            try out.print("[dsos-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
+            try out.print("[cellaris-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
             try out.flush();
             return err;
         };
-        try out.print("[dsos-exec] exit_code={d} goroutines={d} switches={d} instructions={d} fuel_left={d}\n", .{
+        try out.print("[cellaris-exec] exit_code={d} goroutines={d} switches={d} instructions={d} fuel_left={d}\n", .{
             stats.exit_code, stats.goroutines_spawned, stats.context_switches, stats.instructions_executed, stats.fuel_remaining,
         });
     } else {
         const res = wasm.execute(gpa, wasm_bytes, &host_env, .{}, .{ .fuel = fuel }) catch |err| {
-            try out.print("[dsos-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
+            try out.print("[cellaris-exec] REJECTED / TRAPPED: {s}\n", .{@errorName(err)});
             try out.flush();
             return err;
         };
-        try out.print("[dsos-exec] exit_code={d} instructions={d} fuel_left={d}\n", .{
+        try out.print("[cellaris-exec] exit_code={d} instructions={d} fuel_left={d}\n", .{
             res.exit_code, res.instructions_executed, res.fuel_remaining,
         });
     }

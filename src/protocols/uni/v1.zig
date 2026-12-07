@@ -1,6 +1,6 @@
 //! Layer A — UNI v1 (Unified Networking Interface) operations and codec.
 //!
-//! Transport-agnostic TCP listener & stream protocol for DSOS guests.
+//! Transport-agnostic TCP listener & stream protocol for Cellaris guests.
 //!
 //! Payload encodings (little-endian, canonical, trailing bytes rejected):
 //!

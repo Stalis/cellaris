@@ -1,14 +1,14 @@
-# DSOS Binary Wire Format Specification
+# Cellaris Binary Wire Format Specification
 
 ## 1. Frame Structure
 
-Every DSOS message frame consists of a fixed **40-byte header** followed by an optional payload. All multi-byte integers are encoded in **little-endian** byte order.
+Every Cellaris message frame consists of a fixed **40-byte header** followed by an optional payload. All multi-byte integers are encoded in **little-endian** byte order.
 
 ```
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Magic "DSOS"                            |
+|                       Magic "CLRS"                            |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |  Version (1)  | Category (u8) |        Interface ID (u16)     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -36,7 +36,7 @@ Every DSOS message frame consists of a fixed **40-byte header** followed by an o
 
 | Offset | Length | Name | Type | Description |
 |---|---|---|---|---|
-| 0 | 4 | Magic | `[4]u8` | Fixed ASCII string `"DSOS"`. Reject if mismatch. |
+| 0 | 4 | Magic | `[4]u8` | Fixed ASCII string `"CLRS"`. Reject if mismatch. |
 | 4 | 1 | Version | `u8` | Core protocol version; must equal `1`. |
 | 5 | 1 | Category | `u8` | Message semantic category (see below). |
 | 6 | 2 | Interface | `u16` | Interface identifier (e.g. `1` for UFSI). |

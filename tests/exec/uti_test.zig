@@ -1,9 +1,9 @@
 const std = @import("std");
-const dsos = @import("dsos");
+const cellaris = @import("cellaris");
 const build_options = @import("build_options");
-const uti = dsos.uti;
-const exec_host = dsos.exec_host;
-const wasm = dsos.wasm;
+const uti = cellaris.uti;
+const exec_host = cellaris.exec_host;
+const wasm = cellaris.wasm;
 
 fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024));
@@ -91,13 +91,13 @@ test "uti scheduler: existing ufsi-app.wasm runs identically under scheduled mod
     const wasm_bytes = try readFile(gpa, io, build_options.ufsi_app_wasm_path);
     defer gpa.free(wasm_bytes);
 
-    var fs = dsos.ramfs.RamFs.init(gpa, io, .{});
+    var fs = cellaris.ramfs.RamFs.init(gpa, io, .{});
     defer fs.deinit();
 
     const LocalCtx = struct {
-        fs: *dsos.ramfs.RamFs,
-        session: dsos.ramfs.SessionState = undefined,
-        fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) dsos.wire.DispatchResult {
+        fs: *cellaris.ramfs.RamFs,
+        session: cellaris.ramfs.SessionState = undefined,
+        fn dispatch(ptr: *anyopaque, op: u16, payload: []const u8, out: []u8) cellaris.wire.DispatchResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.fs.handle(&self.session, op, payload, out);
         }
@@ -112,8 +112,8 @@ test "uti scheduler: existing ufsi-app.wasm runs identically under scheduled mod
     var host_env = exec_host.Host.init(gpa, .{ .log_enabled = true });
     defer host_env.deinit();
     _ = try host_env.grantCapability(.{
-        .interface = dsos.ufsi.interface_id,
-        .interface_version = dsos.ufsi.version,
+        .interface = cellaris.ufsi.interface_id,
+        .interface_version = cellaris.ufsi.version,
         .target = .{ .local = &ep },
     });
 
@@ -124,9 +124,9 @@ test "uti scheduler: existing ufsi-app.wasm runs identically under scheduled mod
 }
 
 test "uni codec and scope authorization rules" {
-    const uni = dsos.uni;
-    const auth = dsos.auth;
-    const netd = dsos.netd;
+    const uni = cellaris.uni;
+    const auth = cellaris.auth;
+    const netd = cellaris.netd;
 
     var buf: [256]u8 = undefined;
     const l_enc = try uni.encodeRequest(.{ .listen = .{ .host = "127.0.0.1", .port = 8080 } }, &buf);

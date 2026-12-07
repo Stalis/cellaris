@@ -1,7 +1,7 @@
 //! Layer A — UConI v1 (Unified Console Interface) operations and codec.
 //!
-//! Turns terminal input/output into an explicit DSOS capability so only
-//! authorized services (such as `dsh.wasm`) can read user commands or write
+//! Turns terminal input/output into an explicit Cellaris capability so only
+//! authorized services (such as `cellsh.wasm`) can read user commands or write
 //! to the interactive console.
 //!
 //! Payload encodings (little-endian, canonical, trailing bytes rejected):

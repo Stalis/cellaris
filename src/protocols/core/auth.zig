@@ -1,9 +1,9 @@
-//! Layer A — Internal DSOS Authorization & Capability Tokens.
+//! Layer A — Internal Cellaris Authorization & Capability Tokens.
 //!
 //! Provides cryptographically authenticated (HMAC-SHA256) capability tokens
 //! binding a caller session to:
 //!   * `subject`           — logical app/service identity (e.g. "app_alpha")
-//!   * `interface`         — exact DSOS interface authorized (e.g. `.uci`)
+//!   * `interface`         — exact Cellaris interface authorized (e.g. `.uci`)
 //!   * `interface_version` — exact interface version authorized
 //!   * `scope`             — namespace prefix (e.g. "app_alpha.", or "*" for admin)
 //!   * `rights`            — fine-grained operation bitmask (read/write/delete/list/admin)
@@ -192,7 +192,7 @@ pub fn validScope(s: []const u8) bool {
     return true;
 }
 
-/// Mints a signed DSOS capability token using HMAC-SHA256.
+/// Mints a signed Cellaris capability token using HMAC-SHA256.
 pub fn mintToken(secret_key: *const [key_len]u8, params: MintParams) AuthError!Token {
     if (!validSubject(params.subject)) return error.InvalidSubject;
     if (!validScope(params.scope)) return error.InvalidScope;

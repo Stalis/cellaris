@@ -1,6 +1,6 @@
-//! Freestanding DSOS Guest SDK for WebAssembly (`wasm32-freestanding`).
+//! Freestanding Cellaris Guest SDK for WebAssembly (`wasm32-freestanding`).
 //!
-//! Guest programs can ONLY interact with the system through the `"dsos"` host
+//! Guest programs can ONLY interact with the system through the `"cellaris"` host
 //! imports declared below. There is no WASI, no POSIX, no raw sockets, and no
 //! ambient filesystem access.
 const std = @import("std");
@@ -15,14 +15,14 @@ pub const upi = protocols.upi;
 pub const uconi = protocols.uconi;
 
 pub const abi = struct {
-    pub extern "dsos" fn cap_count() callconv(.c) i32;
-    pub extern "dsos" fn cap_info(cap_id: i32, out_ptr: [*]u8) callconv(.c) i32;
-    pub extern "dsos" fn submit(cap_id: i32, opcode: i32, req_ptr: [*]const u8, req_len: i32, out_op_id_ptr: [*]u8) callconv(.c) i32;
-    pub extern "dsos" fn poll(cap_id: i32, op_id: i64) callconv(.c) i32;
-    pub extern "dsos" fn wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: [*]u8, out_buf_cap: i32, out_meta_ptr: [*]u8) callconv(.c) i32;
-    pub extern "dsos" fn wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: [*]u8) callconv(.c) i32;
-    pub extern "dsos" fn abandon(cap_id: i32, op_id: i64) callconv(.c) i32;
-    pub extern "dsos" fn log(ptr: [*]const u8, len: i32) callconv(.c) i32;
+    pub extern "cellaris" fn cap_count() callconv(.c) i32;
+    pub extern "cellaris" fn cap_info(cap_id: i32, out_ptr: [*]u8) callconv(.c) i32;
+    pub extern "cellaris" fn submit(cap_id: i32, opcode: i32, req_ptr: [*]const u8, req_len: i32, out_op_id_ptr: [*]u8) callconv(.c) i32;
+    pub extern "cellaris" fn poll(cap_id: i32, op_id: i64) callconv(.c) i32;
+    pub extern "cellaris" fn wait(cap_id: i32, op_id: i64, timeout_ms: i64, out_buf_ptr: [*]u8, out_buf_cap: i32, out_meta_ptr: [*]u8) callconv(.c) i32;
+    pub extern "cellaris" fn wait_any(cap_id: i32, timeout_ms: i64, out_op_id_ptr: [*]u8) callconv(.c) i32;
+    pub extern "cellaris" fn abandon(cap_id: i32, op_id: i64) callconv(.c) i32;
+    pub extern "cellaris" fn log(ptr: [*]const u8, len: i32) callconv(.c) i32;
 };
 
 pub const CapInfo = struct {
@@ -458,7 +458,7 @@ pub const UtiClient = struct {
     }
 };
 
-/// Freestanding UNI v1 client (TCP listener & stream networking over DSOS ABI).
+/// Freestanding UNI v1 client (TCP listener & stream networking over Cellaris ABI).
 pub const UniClient = struct {
     cap_id: i32,
 

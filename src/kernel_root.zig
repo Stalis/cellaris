@@ -1,4 +1,4 @@
-//! Freestanding-safe DSOS Kernel root module (no sockets, no POSIX, no std.Io).
+//! Freestanding-safe Cellaris Kernel root module (no sockets, no POSIX, no std.Io).
 //! Imported by bare-metal architecture entry points (`src/arch/aarch64/main.zig`).
 pub const pal = @import("pal/pal.zig");
 pub const wire = @import("protocols/core/wire.zig");

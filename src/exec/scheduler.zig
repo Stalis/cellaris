@@ -12,13 +12,13 @@
 //!   * Non-blocking `YIELD`, `SLEEP` (deterministic virtual clock or real `Io`),
 //!     `JOIN`, and automatic Go-style `error.Deadlock` detection when all
 //!     goroutines are permanently asleep.
-//!   * Exposes UTI v1 strictly through the standard `"dsos"` Host ABI (`AsyncEndpoint`).
+//!   * Exposes UTI v1 strictly through the standard `"cellaris"` Host ABI (`AsyncEndpoint`).
 const std = @import("std");
 const pal = @import("../pal/pal.zig");
 const wire = @import("../protocols/core/wire.zig");
 const outcome_mod = @import("../protocols/core/outcome.zig");
 const uti = @import("../protocols/uti/v1.zig");
-const dsos_host = @import("host.zig");
+const exec_host = @import("host.zig");
 const wasm_mod = @import("wasm/module.zig");
 const wasm_vm = @import("wasm/vm.zig");
 
@@ -146,7 +146,7 @@ const Channel = struct {
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
     inst: *wasm_vm.Instance,
-    host: *dsos_host.Host,
+    host: *exec_host.Host,
     options: SchedulerOptions,
 
     ops: []OpSlot,
@@ -170,7 +170,7 @@ pub const Scheduler = struct {
     pub fn init(
         gpa: std.mem.Allocator,
         inst: *wasm_vm.Instance,
-        host: *dsos_host.Host,
+        host: *exec_host.Host,
         options: SchedulerOptions,
     ) !*Scheduler {
         const s = try gpa.create(Scheduler);
@@ -219,7 +219,7 @@ pub const Scheduler = struct {
         self.gpa.destroy(self);
     }
 
-    pub fn asyncEndpoint(self: *Scheduler) dsos_host.AsyncEndpoint {
+    pub fn asyncEndpoint(self: *Scheduler) exec_host.AsyncEndpoint {
         return .{
             .ctx = self,
             .gpa = self.gpa,
@@ -480,7 +480,7 @@ pub const Scheduler = struct {
         return self.handleSubmit(opcode, payload);
     }
 
-    fn pollCallback(ctx: *anyopaque, id: wire.OperationId) ?dsos_host.PollState {
+    fn pollCallback(ctx: *anyopaque, id: wire.OperationId) ?exec_host.PollState {
         const self: *Scheduler = @ptrCast(@alignCast(ctx));
         const slot = self.lookupOp(id) orelse return null;
         return switch (slot.state) {
@@ -492,7 +492,7 @@ pub const Scheduler = struct {
         };
     }
 
-    fn tryWaitCallback(ctx: *anyopaque, id: wire.OperationId) dsos_host.TryWaitResult {
+    fn tryWaitCallback(ctx: *anyopaque, id: wire.OperationId) exec_host.TryWaitResult {
         const self: *Scheduler = @ptrCast(@alignCast(ctx));
         const slot = self.lookupOp(id) orelse return .{ .err = .unknown_operation };
         switch (slot.state) {
@@ -512,7 +512,7 @@ pub const Scheduler = struct {
         }
     }
 
-    fn tryWaitAnyCallback(ctx: *anyopaque) dsos_host.TryWaitAnyResult {
+    fn tryWaitAnyCallback(ctx: *anyopaque) exec_host.TryWaitAnyResult {
         const self: *Scheduler = @ptrCast(@alignCast(ctx));
         var best: ?*OpSlot = null;
         var any_live = false;
@@ -653,7 +653,7 @@ pub const Scheduler = struct {
                 self.completeOp(slot, enc);
             },
             .yield => {
-                // Remains pending until the caller parks via `dsos.wait`, forcing a reschedule.
+                // Remains pending until the caller parks via `cellaris.wait`, forcing a reschedule.
                 slot.is_yield = true;
             },
             .sleep => |r| {

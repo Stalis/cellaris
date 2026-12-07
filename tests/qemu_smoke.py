@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end bare-metal aarch64 QEMU boot & dsh.wasm smoke test."""
+"""End-to-end bare-metal aarch64 QEMU boot & cellsh.wasm smoke test."""
 import subprocess
 import sys
 
@@ -8,11 +8,11 @@ SCRIPT = "\n".join([
     "svc help",
     "caps",
     "svc list",
-    "svc status dsh",
+    "svc status cellsh",
     "svc units",
     "ls",
     "touch /bare.txt",
-    "write /bare.txt Hello from aarch64 bare-metal DSOS!",
+    "write /bare.txt Hello from aarch64 bare-metal Cellaris!",
     "cat /bare.txt",
     "cp /bare.txt /copy.txt",
     "mv /copy.txt /moved.txt",
@@ -34,18 +34,18 @@ SCRIPT = "\n".join([
 ])
 
 EXPECTED = [
-    "DSOS Bare-Metal Kernel (aarch64-virt)",
-    "DSOS Service Shell (dsh.wasm)",
-    "svc — DSOS Service Manager",
+    "Cellaris Bare-Metal Kernel (aarch64-virt)",
+    "Cellaris Service Shell (cellsh.wasm)",
+    "svc — Cellaris Service Manager",
     "Granted capabilities (5):",
     "kernel.ufsi",
     "kernel.uconi",
     "demo-go",
-    "/dsh.wasm",
+    "/cellsh.wasm",
     "touched /bare.txt",
-    "wrote 35 bytes to /bare.txt",
-    "Hello from aarch64 bare-metal DSOS!",
-    "copied 35 bytes /bare.txt -> /copy.txt",
+    "wrote 39 bytes to /bare.txt",
+    "Hello from aarch64 bare-metal Cellaris!",
+    "copied 39 bytes /bare.txt -> /copy.txt",
     "moved /copy.txt -> /moved.txt",
     "removed /moved.txt",
     "/moved.txt: exists=false",
@@ -63,7 +63,7 @@ EXPECTED = [
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print(f"usage: {sys.argv[0]} <dsos-kernel.elf> [--hvf]", file=sys.stderr)
+        print(f"usage: {sys.argv[0]} <cellaris-kernel.elf> [--hvf]", file=sys.stderr)
         return 2
 
     kernel_elf = sys.argv[1]

@@ -1,9 +1,9 @@
 const std = @import("std");
-const dsos = @import("dsos");
+const cellaris = @import("cellaris");
 const build_options = @import("build_options");
-const auth = dsos.auth;
-const upi = dsos.upi;
-const kernel_mod = dsos.kernel;
+const auth = cellaris.auth;
+const upi = cellaris.upi;
+const kernel_mod = cellaris.kernel;
 
 fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024));
@@ -175,14 +175,14 @@ test "kernel service manager: read-only UPI principal cannot spawn or stop servi
     const sp_out = ep.tryWaitFn(ep.ctx, sp_op);
     switch (sp_out) {
         .ready => |o| switch (o) {
-            .failed => |f| try std.testing.expectEqual(dsos.wire.ErrorCode.permission_denied, f.code),
+            .failed => |f| try std.testing.expectEqual(cellaris.wire.ErrorCode.permission_denied, f.code),
             else => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
 }
 
-test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI commands" {
+test "cellsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI commands" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -191,11 +191,11 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         \\svc help
         \\caps
         \\svc list
-        \\svc status dsh
+        \\svc status cellsh
         \\ls
         \\ls /ufsi
         \\touch /empty.txt
-        \\write /greeting.txt Hello from dsh.wasm!
+        \\write /greeting.txt Hello from cellsh.wasm!
         \\cat /greeting.txt
         \\cp /greeting.txt /copy.txt
         \\mv /copy.txt /moved.txt
@@ -223,7 +223,7 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         \\
     ;
 
-    const con = try dsos.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
+    const con = try cellaris.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
     defer con.deinit();
 
     const kern = try kernel_mod.Kernel.init(gpa, io, .{ .console = con });
@@ -232,7 +232,7 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
     try kern.seedConfig("app_beta.secret", "shell-protected");
 
     const modules = [_]struct { path: []const u8, bin: []const u8 }{
-        .{ .path = "/dsh.wasm", .bin = build_options.dsh_wasm_path },
+        .{ .path = "/cellsh.wasm", .bin = build_options.cellsh_wasm_path },
         .{ .path = "/ufsi-app.wasm", .bin = build_options.ufsi_app_wasm_path },
         .{ .path = "/uci-app.wasm", .bin = build_options.uci_app_wasm_path },
         .{ .path = "/uti-app.wasm", .bin = build_options.uti_app_wasm_path },
@@ -243,12 +243,12 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         try kern.installModule(m.path, bytes);
     }
 
-    const dsh_sid = try kern.spawnService(.{
+    const cellsh_sid = try kern.spawnService(.{
         .kind = .daemon,
         .restart_policy = .never,
         .fuel = 0,
-        .name = "dsh",
-        .module_path = "/dsh.wasm",
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
         .grants = &.{
             .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
             .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
@@ -257,18 +257,18 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
         },
     });
 
-    const wres = try kern.waitService(dsh_sid);
+    const wres = try kern.waitService(cellsh_sid);
     try std.testing.expectEqual(upi.ServiceState.exited, wres.state);
     try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
 
     const out = try con.capturedOutput(gpa);
     defer gpa.free(out);
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "DSOS Service Shell (dsh.wasm)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Cellaris Service Shell (cellsh.wasm)") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "kernel.uconi") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "/dsh.wasm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/cellsh.wasm") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "/ufsi-app.wasm") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "Hello from dsh.wasm!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hello from cellsh.wasm!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "exists=false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "demo.mode = sandbox") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Wasm guest completed successfully!") != null);
@@ -291,7 +291,7 @@ test "dsh.wasm: sandboxed Wasm shell via UConI executes UFSI, UCI, UTI, and UPI 
 
 test "quota allocator: enforces byte limit, tracks peak, and reclaims on free" {
     const gpa = std.testing.allocator;
-    var qa = dsos.quota.QuotaAllocator.init(gpa, 128);
+    var qa = cellaris.quota.QuotaAllocator.init(gpa, 128);
     const alloc = qa.allocator();
 
     const a = try alloc.alloc(u8, 64);
@@ -314,31 +314,31 @@ test "quota allocator: enforces byte limit, tracks peak, and reclaims on free" {
 
 test "initrd: pack and unpack into Kernel RamFs" {
     const gpa = std.testing.allocator;
-    const entries = [_]dsos.initrd.Entry{
+    const entries = [_]cellaris.initrd.Entry{
         .{ .path = "/a.wasm", .data = "wasm-bytes-a" },
         .{ .path = "/b.txt", .data = "hello initrd" },
     };
-    const archive = try dsos.initrd.pack(gpa, &entries);
+    const archive = try cellaris.initrd.pack(gpa, &entries);
     defer gpa.free(archive);
 
     const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
     defer kern.deinit();
 
-    const count = try dsos.initrd.unpackInto(archive, kern);
+    const count = try cellaris.initrd.unpackInto(archive, kern);
     try std.testing.expectEqual(@as(u16, 2), count);
     try std.testing.expectEqual(@as(u64, 12), kern.fs.stat("/a.wasm").size);
     try std.testing.expectEqual(@as(u64, 12), kern.fs.stat("/b.txt").size);
 
-    try std.testing.expectError(error.InvalidMagic, dsos.initrd.iterate("BADMAGIC"));
+    try std.testing.expectError(error.InvalidMagic, cellaris.initrd.iterate("BADMAGIC"));
 }
 
 test "ramfs capability enforcement: scope prefix and read-only rights" {
     const gpa = std.testing.allocator;
-    var fs = dsos.ramfs.RamFs.initFreestanding(gpa, .{});
+    var fs = cellaris.ramfs.RamFs.initFreestanding(gpa, .{});
     defer fs.deinit();
 
     // Seed two files with admin session (no principal)
-    var admin_sess: dsos.ramfs.SessionState = undefined;
+    var admin_sess: cellaris.ramfs.SessionState = undefined;
     fs.initSession(&admin_sess);
     defer fs.deinitSession(&admin_sess);
     inline for (.{ "/app_data.txt", "/secret.txt" }) |p| {
@@ -357,7 +357,7 @@ test "ramfs capability enforcement: scope prefix and read-only rights" {
     });
     const principal = try auth.verifyToken(&key, &tok, .ufsi, 1, 0);
 
-    var sess: dsos.ramfs.SessionState = undefined;
+    var sess: cellaris.ramfs.SessionState = undefined;
     fs.initSession(&sess);
     defer fs.deinitSession(&sess);
     fs.onAuthenticated(&sess, principal);
@@ -378,13 +378,13 @@ test "ramfs capability enforcement: scope prefix and read-only rights" {
     // LIST filters to authorized scope only
     var out_buf: [256]u8 = undefined;
     const enc = try fs.listEncodedSession(&sess, "", &out_buf);
-    const res = try dsos.ufsi.decodeResult(.list, enc);
+    const res = try cellaris.ufsi.decodeResult(.list, enc);
     try std.testing.expectEqual(@as(u16, 1), res.list.count);
     var it = res.list.iterator();
     try std.testing.expectEqualStrings("/app_data.txt", it.next().?.path);
 }
 
-test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART simulation)" {
+test "uconi char_device backend drives cellsh.wasm with backspace and CRLF (UART simulation)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -412,7 +412,7 @@ test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART si
     var uart = FakeUart{ .rx = "lss\x7f\r\nexit\r\n", .gpa = gpa };
     defer uart.tx.deinit(gpa);
 
-    const con = try dsos.uconi_srv.ConsoleService.initFreestanding(gpa, .{
+    const con = try cellaris.uconi_srv.ConsoleService.initFreestanding(gpa, .{
         .char_device = .{
             .ctx = &uart,
             .writeFn = FakeUart.writeCb,
@@ -425,16 +425,16 @@ test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART si
     const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{ .console = con });
     defer kern.deinit();
 
-    const dsh_bytes = try readFile(gpa, io, build_options.dsh_wasm_path);
-    defer gpa.free(dsh_bytes);
-    try kern.installModule("/dsh.wasm", dsh_bytes);
+    const cellsh_bytes = try readFile(gpa, io, build_options.cellsh_wasm_path);
+    defer gpa.free(cellsh_bytes);
+    try kern.installModule("/cellsh.wasm", cellsh_bytes);
 
     const sid = try kern.spawnService(.{
         .kind = .daemon,
         .restart_policy = .never,
         .fuel = 0,
-        .name = "dsh",
-        .module_path = "/dsh.wasm",
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
         .grants = &.{
             .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
             .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
@@ -446,7 +446,7 @@ test "uconi char_device backend drives dsh.wasm with backspace and CRLF (UART si
     const wres = try kern.waitService(sid);
     try std.testing.expectEqual(upi.ServiceState.exited, wres.state);
     try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "/dsh.wasm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "/cellsh.wasm") != null);
     try std.testing.expect(std.mem.indexOf(u8, uart.tx.items, "bye.") != null);
 }
 
@@ -454,7 +454,7 @@ test "kernel heap: coalescing, arbitrary alignment, resize, and full reclamation
     const backing = try std.testing.allocator.alignedAlloc(u8, .@"16", 256 * 1024);
     defer std.testing.allocator.free(backing);
 
-    var kh = dsos.kernel_heap.KernelHeap.init(backing);
+    var kh = cellaris.kernel_heap.KernelHeap.init(backing);
     const alloc = kh.allocator();
 
     // Test high alignment (4096-byte page alignment)

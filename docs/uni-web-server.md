@@ -1,8 +1,8 @@
-# DSOS UNI v1 & Sandboxed Wasm HTTP/1.1 Web Server
+# Cellaris UNI v1 & Sandboxed Wasm HTTP/1.1 Web Server
 
 ## 1. Unified Networking Interface (UNI v1, `InterfaceId.uni = 4`)
 
-UNI v1 exposes TCP listening and streaming strictly as asynchronous DSOS protocol messages (`src/protocols/uni/v1.zig`), backed by an async host network service (`src/services/netd/netd.zig`):
+UNI v1 exposes TCP listening and streaming strictly as asynchronous Cellaris protocol messages (`src/protocols/uni/v1.zig`), backed by an async host network service (`src/services/netd/netd.zig`):
 
 | Opcode | Name | Request | Completion |
 |---|---|---|---|
@@ -22,7 +22,7 @@ UNI v1 exposes TCP listening and streaming strictly as asynchronous DSOS protoco
 
 ## 2. Full-Stack Wasm HTTP/1.1 Server (`http-server.wasm`)
 
-`src/guest/apps/http_server.zig` runs **entirely inside the Wasm sandbox** with zero POSIX/WASI access, combining all four DSOS interfaces:
+`src/guest/apps/http_server.zig` runs **entirely inside the Wasm sandbox** with zero POSIX/WASI access, combining all four Cellaris interfaces:
 - **UCI v1**: reads scoped config (`webapp.host`, `webapp.port`, `webapp.title`, `webapp.max_requests`).
 - **UFSI v1**: serves static files (`/index.html`, `/<file>`) from RAMFS.
 - **UNI v1**: listens on TCP and exchanges HTTP/1.1 frames.
@@ -32,13 +32,13 @@ UNI v1 exposes TCP listening and streaming strictly as asynchronous DSOS protoco
 
 ```sh
 zig build
-./zig-out/bin/dsos-exec ./zig-out/bin/http-server.wasm \
+./zig-out/bin/cellaris-exec ./zig-out/bin/http-server.wasm \
   --net-scope tcp:127.0.0.1:8080 \
   --in-memory-ramfs \
   --in-memory-kv \
   --subject webapp \
   --seed-kv webapp.port=8080 \
-  --seed-kv "webapp.title=DSOS Wasm Server" \
+  --seed-kv "webapp.title=Cellaris Wasm Server" \
   --unlimited-fuel
 ```
 
@@ -51,20 +51,20 @@ curl -i http://127.0.0.1:8080/health
 
 ## 3. TypeScript / AssemblyScript HTTP/1.1 Server (`guests/ts/`)
 
-The exact same DSOS HTTP server is also implemented in **AssemblyScript** (`guests/ts/assembly/http_server.ts` + `guests/ts/assembly/dsos.ts`), proving language independence of the DSOS Wasm ABI:
-- Compiles via **Bun** (`bun run --cwd guests/ts build`) to a **6.5 KiB** freestanding `.wasm` binary with **strictly `"dsos"` imports only** (`--use abort=assembly/dsos/dsosAbort`, zero WASI, zero `env`).
+The exact same Cellaris HTTP server is also implemented in **AssemblyScript** (`guests/ts/assembly/http_server.ts` + `guests/ts/assembly/cellaris.ts`), proving language independence of the Cellaris Wasm ABI:
+- Compiles via **Bun** (`bun run --cwd guests/ts build`) to a **6.5 KiB** freestanding `.wasm` binary with **strictly `"cellaris"` imports only** (`--use abort=assembly/cellaris/cellarisAbort`, zero WASI, zero `env`).
 - Uses a Go-style UTI channel (`gPoolCh`) as a bounded semaphore over 8 pre-allocated 16 KiB per-goroutine arenas so concurrent goroutines perform zero heap allocations and never race on the stub allocator.
 
 ```sh
 bun install --cwd guests/ts
 bun run --cwd guests/ts build
 
-./zig-out/bin/dsos-exec ./guests/ts/build/ts-http-server.wasm \
+./zig-out/bin/cellaris-exec ./guests/ts/build/ts-http-server.wasm \
   --net-scope tcp:127.0.0.1:8080 \
   --in-memory-ramfs \
   --in-memory-kv \
   --subject tsweb \
   --seed-kv tsweb.port=8080 \
-  --seed-kv "tsweb.title=DSOS TypeScript Server" \
+  --seed-kv "tsweb.title=Cellaris TypeScript Server" \
   --unlimited-fuel
 ```

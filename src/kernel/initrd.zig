@@ -1,10 +1,10 @@
-//! DSOS Boot Initrd Archive Codec (`"DSOSINIT"` v1).
+//! Cellaris Boot Initrd Archive Codec (`"CLRSINIT"` v1).
 //!
 //! Compact, zero-dependency binary archive for loading initial Wasm service
 //! modules and boot files into kernel `RamFs` on bare-metal targets.
 //!
 //! Wire format (little-endian):
-//!   magic: [8]u8 = "DSOSINIT"
+//!   magic: [8]u8 = "CLRSINIT"
 //!   version: u16 = 1
 //!   count: u16
 //!   entries[count]:
@@ -16,7 +16,7 @@ const std = @import("std");
 const wire = @import("../protocols/core/wire.zig");
 const ufsi = @import("../protocols/ufsi/v1.zig");
 
-pub const magic = "DSOSINIT";
+pub const magic = "CLRSINIT";
 pub const format_version: u16 = 1;
 
 pub const Entry = struct {

@@ -1,9 +1,9 @@
-//! Layer E — WebAssembly binary parser and strict DSOS load-time verifier.
+//! Layer E — WebAssembly binary parser and strict Cellaris load-time verifier.
 //!
-//! Enforces the DSOS execution contract BEFORE any guest instruction can run:
+//! Enforces the Cellaris execution contract BEFORE any guest instruction can run:
 //! 1. Only valid Wasm 1.0 binary modules with canonical sections are accepted.
-//! 2. Imports are strictly restricted to the `"dsos"` host module with exact
-//!    DSOS Host ABI function signatures (no WASI, no POSIX, no raw `env`, no
+//! 2. Imports are strictly restricted to the `"cellaris"` host module with exact
+//!    Cellaris Host ABI function signatures (no WASI, no POSIX, no raw `env`, no
 //!    imported host memory/tables/globals).
 //! 3. Memory, table, function, and local counts are bounded by `VerifyPolicy`.
 //! 4. Every function body is decoded and structurally validated (balanced
@@ -188,7 +188,7 @@ pub const ExpectedSig = struct {
     results: []const ValType,
 };
 
-/// Canonical Wasm signatures for every allowed `"dsos"` host import.
+/// Canonical Wasm signatures for every allowed `"cellaris"` host import.
 pub fn expectedHostSig(f: host.HostFn) ExpectedSig {
     return switch (f) {
         .cap_count => .{ .params = &.{}, .results = &.{.i32} },
@@ -312,7 +312,7 @@ pub fn parseAndVerify(gpa: std.mem.Allocator, bytes: []const u8, policy: VerifyP
                     types.appendAssumeCapacity(.{ .params = params, .results = results });
                 }
             },
-            2 => { // Import section — STRICT DSOS-ONLY ENFORCEMENT
+            2 => { // Import section — STRICT CELLARIS-ONLY ENFORCEMENT
                 const count = try sr.readU32Leb();
                 try imports.ensureTotalCapacity(a, count);
                 var i: u32 = 0;
@@ -321,7 +321,7 @@ pub fn parseAndVerify(gpa: std.mem.Allocator, bytes: []const u8, policy: VerifyP
                     const field_name = try sr.readName();
                     const kind = try sr.readByte();
 
-                    // Disallow importing memory, tables, globals, or any non-"dsos" module!
+                    // Disallow importing memory, tables, globals, or any non-"cellaris" module!
                     if (kind != 0x00) return error.ForbiddenImport;
                     if (!std.mem.eql(u8, mod_name, host.host_module_name)) return error.ForbiddenImport;
 
@@ -596,7 +596,7 @@ pub fn parseAndVerify(gpa: std.mem.Allocator, bytes: []const u8, policy: VerifyP
     mod.functions = functions.items;
     mod.data_segments = data_segments.items;
 
-    // Enforce DSOS module-level policies
+    // Enforce Cellaris module-level policies
     if (policy.require_exported_memory) {
         if (mod.findExport("memory", .memory) == null) return error.MissingExportedMemory;
     }

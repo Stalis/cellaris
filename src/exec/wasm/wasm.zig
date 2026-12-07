@@ -1,4 +1,4 @@
-//! Layer E — DSOS WebAssembly execution runtime facade.
+//! Layer E — Cellaris WebAssembly execution runtime facade.
 pub const module = @import("module.zig");
 pub const vm = @import("vm.zig");
 

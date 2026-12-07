@@ -1,11 +1,11 @@
 const std = @import("std");
-const dsos = @import("dsos");
+const cellaris = @import("cellaris");
 const build_options = @import("build_options");
-const wire = dsos.wire;
-const ufsi = dsos.ufsi;
-const ramfs = dsos.ramfs;
-const exec_host = dsos.exec_host;
-const wasm = dsos.wasm;
+const wire = cellaris.wire;
+const ufsi = cellaris.ufsi;
+const ramfs = cellaris.ramfs;
+const exec_host = cellaris.exec_host;
+const wasm = cellaris.wasm;
 const wasm_mod = wasm.module;
 const wasm_vm = wasm.vm;
 
@@ -38,17 +38,17 @@ test "wasm verifier: rejects real Zig-compiled rogue WASI binary" {
     try std.testing.expectError(error.ForbiddenImport, wasm_mod.parseAndVerify(gpa, rogue_bytes, .{}));
 }
 
-test "wasm verifier: rejects unknown dsos host function and mismatched signature" {
+test "wasm verifier: rejects unknown cellaris host function and mismatched signature" {
     const gpa = std.testing.allocator;
 
-    // Hand-crafted minimal Wasm importing dsos.raw_syscall () -> ()
+    // Hand-crafted minimal Wasm importing cellaris.raw_syscall () -> ()
     const bad_name = [_]u8{
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
         // Type section: 1 type () -> ()
         0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-        // Import section: 1 import "dsos"."raw_syscall" func type 0 (20 bytes = 0x14)
-        0x02, 0x14, 0x01,
-        0x04, 'd', 's', 'o', 's',
+        // Import section: 1 import "cellaris"."raw_syscall" func type 0 (24 bytes = 0x18)
+        0x02, 0x18, 0x01,
+        0x08, 'c', 'e', 'l', 'l', 'a', 'r', 'i', 's',
         0x0b, 'r', 'a', 'w', '_', 's', 'y', 's', 'c', 'a', 'l', 'l',
         0x00, 0x00,
     };
@@ -57,14 +57,14 @@ test "wasm verifier: rejects unknown dsos host function and mismatched signature
         .require_entry_export = null,
     }));
 
-    // Hand-crafted minimal Wasm importing dsos.cap_count with WRONG signature (i32) -> (i32)
+    // Hand-crafted minimal Wasm importing cellaris.cap_count with WRONG signature (i32) -> (i32)
     const bad_sig = [_]u8{
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
         // Type section: 1 type (i32) -> (i32)
         0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
-        // Import section: 1 import "dsos"."cap_count" func type 0 (18 bytes = 0x12)
-        0x02, 0x12, 0x01,
-        0x04, 'd', 's', 'o', 's',
+        // Import section: 1 import "cellaris"."cap_count" func type 0 (22 bytes = 0x16)
+        0x02, 0x16, 0x01,
+        0x08, 'c', 'e', 'l', 'l', 'a', 'r', 'i', 's',
         0x09, 'c', 'a', 'p', '_', 'c', 'o', 'u', 'n', 't',
         0x00, 0x00,
     };
@@ -181,7 +181,7 @@ test "wasm guest e2e: real Zig ufsi-app.wasm runs against in-process RAMFS capab
     // Verify guest actually created and wrote the file in RAMFS via UFSI protocol
     const st = fs.stat("/wasm-hello.txt");
     try std.testing.expect(st.exists);
-    try std.testing.expectEqual(@as(u64, 44), st.size);
+    try std.testing.expectEqual(@as(u64, 48), st.size);
 
     // Verify captured logs contain expected milestones
     const logs = host_env.capturedLogs();

@@ -1,6 +1,6 @@
 //! Layer A — UPI v1 (Unified Process & Service Interface) operations and codec.
 //!
-//! In DSOS, the kernel itself is the service manager (no separate initd/systemd).
+//! In Cellaris, the kernel itself is the service manager (no separate initd/systemd).
 //! Every process is a managed service — either a built-in `.kernel` facility,
 //! a `.oneshot` task, or a long-lived `.daemon` with optional restart supervision.
 //!
