@@ -821,6 +821,20 @@ pub const UpiClient = struct {
         @memcpy(out_buf[0..n], res.list_modules[0..n]);
         return out_buf[0..n];
     }
+
+    pub fn cloneUnit(self: UpiClient, req: upi.CloneRequest, out_buf: []u8) GuestError![]const u8 {
+        var req_buf: [256]u8 = undefined;
+        const payload = upi.encodeRequest(.{ .clone_unit = req }, &req_buf) catch return error.ProtocolError;
+        const op_id = try submitRaw(self.cap_id, @intFromEnum(upi.Opcode.clone_unit), payload);
+        var resp_buf: [4096 + 16]u8 = undefined;
+        const w = try waitRaw(self.cap_id, op_id, -1, &resp_buf);
+        if (w.meta.kind == 1) return mapWireErr(w.meta.value);
+        if (w.meta.kind != 0) return error.OutcomeUnknown;
+        const res = upi.decodeResult(.clone_unit, w.payload) catch return error.ProtocolError;
+        const n = @min(res.clone_unit.len, out_buf.len);
+        @memcpy(out_buf[0..n], res.clone_unit[0..n]);
+        return out_buf[0..n];
+    }
 };
 
 /// Freestanding UConI v1 client (Unified Console Interface).

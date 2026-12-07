@@ -118,4 +118,12 @@ cellaris> svc providers
 cellaris> svc register fs-reader.wasm --name reader
 cellaris> svc bind reader default ufsi://my-fs/output
 cellaris> svc start reader
+
+# Or register, configure, and start in one command:
+cellaris> svc volume create logs2
+cellaris> svc register file-server.wasm --name fs1 --bind logs=ufsi://logs --set log_file=/a1.log --start
+
+# Clone an existing service with a new ID and its own bindings/config (auto-starts by default):
+cellaris> svc clone fs1 fs2 --bind logs=ufsi://logs2 --set log_file=/a2.log
+cellaris> svc clone fs1 fs3 --no-start
 ```

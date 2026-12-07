@@ -798,6 +798,22 @@ pub const UpiSession = struct {
                 };
                 self.completeOpLocked(slot, enc);
             },
+            .clone_unit => |r| {
+                if (!self.principal.hasRight(.write)) {
+                    self.failOpLocked(slot, .permission_denied);
+                    return op_id;
+                }
+                var txt_buf: [4096]u8 = undefined;
+                const summary = self.kernel.cloneService(r, &txt_buf) catch |err| {
+                    self.failOpLocked(slot, mapRegErr(err));
+                    return op_id;
+                };
+                const enc = upi.encodeResult(.{ .clone_unit = summary }, self.scratch) catch {
+                    self.failOpLocked(slot, .resource_exhausted);
+                    return op_id;
+                };
+                self.completeOpLocked(slot, enc);
+            },
         }
         return op_id;
     }
@@ -1250,7 +1266,7 @@ pub const Kernel = struct {
         return started;
     }
 
-    fn copyKvDirect(self: *Kernel, key: []const u8, out: []u8) ?[]const u8 {
+    pub fn copyKvDirect(self: *Kernel, key: []const u8, out: []u8) ?[]const u8 {
         self.kv.rwlock.lockShared();
         defer self.kv.rwlock.unlockShared();
         const val = self.kv.entries.get(key) orelse return null;
@@ -2017,6 +2033,177 @@ pub const Kernel = struct {
         if (std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{req.name})) |k| {
             var tmp: [16]u8 = undefined;
             if (self.copyKvDirect(k, &tmp) == null) self.kv.seed(k, "false") catch {};
+        } else |_| {}
+
+        return formatRegisteredSummaryLocked(self, reg, out_summary);
+    }
+
+    /// Clones an existing registered service (`source_name`) into a new independent
+    /// registered service (`new_name`) with its own `[[provides]]` ports, a deep copy
+    /// of all port bindings, and a copy of all `<source_name>.*` UCI config keys into
+    /// `<new_name>.*`. Works identically for Wasm, static `kmod://`, and dynamic `.cmod`.
+    pub fn cloneService(self: *Kernel, req: upi.CloneRequest, out_summary: []u8) ![]const u8 {
+        if (!auth.validSubject(req.source_name) or !auth.validSubject(req.new_name)) {
+            return error.InvalidArgument;
+        }
+        if (std.mem.eql(u8, req.source_name, req.new_name)) {
+            return error.InvalidArgument;
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const src = self.findRegisteredLocked(req.source_name) orelse return error.NotFound;
+
+        const kind: upi.ServiceKind = switch (req.kind_hint) {
+            1 => .oneshot,
+            2 => .daemon,
+            else => src.kind,
+        };
+        const restart_policy: upi.RestartPolicy = switch (req.restart_hint) {
+            1 => .never,
+            2 => .on_failure,
+            3 => .always,
+            else => src.restart_policy,
+        };
+
+        // Snapshot metadata from `src` before replacing any existing registration named `new_name`
+        const mod_copy = try self.gpa.dupe(u8, src.module_path);
+        errdefer self.gpa.free(mod_copy);
+        const name_copy = try self.gpa.dupe(u8, req.new_name);
+        errdefer self.gpa.free(name_copy);
+
+        const reg = try self.gpa.create(RegisteredService);
+        errdefer self.gpa.destroy(reg);
+        reg.* = .{
+            .name = name_copy,
+            .module_path = mod_copy,
+            .is_native = src.is_native,
+            .kind = kind,
+            .restart_policy = restart_policy,
+            .manifest = src.manifest,
+        };
+        errdefer {
+            // reg.deinit frees name_copy & mod_copy, so avoid double-free via manual cleanup on err
+            for (reg.bindings.items) |*b| b.deinit(self.gpa);
+            reg.bindings.deinit(self.gpa);
+        }
+
+        // Deep-copy all port bindings from `src`
+        for (src.bindings.items) |*b| {
+            const pn = try self.gpa.dupe(u8, b.port_name);
+            errdefer self.gpa.free(pn);
+            const tu = try self.gpa.dupe(u8, b.target_uri);
+            errdefer self.gpa.free(tu);
+            const sc = try self.gpa.dupe(u8, b.scope);
+            errdefer self.gpa.free(sc);
+            try reg.bindings.append(self.gpa, .{
+                .port_name = pn,
+                .target_uri = tu,
+                .scope = sc,
+                .rights_override = b.rights_override,
+            });
+        }
+
+        // Remove any prior registration with the target name
+        for (self.registered.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing.name, req.new_name)) {
+                self.removeProvidersForServiceLocked(req.new_name);
+                _ = self.registered.orderedRemove(idx);
+                existing.deinit(self.gpa);
+                break;
+            }
+        }
+
+        // Register independent `[[provides]]` provider ports under `new_name`
+        if (reg.manifest) |*m| {
+            for (m.provides()) |*prov| {
+                if (reg.is_native) {
+                    const np = try kmod_abi.NativePort.init(
+                        self.gpa,
+                        prov.port(),
+                        prov.interface,
+                        prov.interface_version,
+                        prov.rights,
+                    );
+                    errdefer np.deinit();
+                    try self.addProvider(
+                        prov.interface,
+                        prov.interface_version,
+                        req.new_name,
+                        prov.port(),
+                        prov.rights,
+                        .{ .native_port = np },
+                        false,
+                    );
+                } else {
+                    const ch = try channel_mod.ProviderChannel.init(
+                        self.gpa,
+                        prov.interface,
+                        prov.interface_version,
+                        prov.rights,
+                    );
+                    errdefer ch.deinit();
+                    try self.addProvider(
+                        prov.interface,
+                        prov.interface_version,
+                        req.new_name,
+                        prov.port(),
+                        prov.rights,
+                        .{ .wasm_channel = ch },
+                        false,
+                    );
+                }
+            }
+        }
+
+        try self.registered.append(self.gpa, reg);
+
+        // Mirror unit metadata into UCI
+        var kbuf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.module", .{req.new_name})) |k| self.kv.seed(k, reg.module_path) catch {} else |_| {}
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.kind", .{req.new_name})) |k| self.kv.seed(k, @tagName(kind)) catch {} else |_| {}
+        const rst_str: []const u8 = switch (restart_policy) {
+            .never => "never",
+            .on_failure => "on-failure",
+            .always => "always",
+        };
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.restart", .{req.new_name})) |k| self.kv.seed(k, rst_str) catch {} else |_| {}
+        if (std.fmt.bufPrint(&kbuf, "svc.{s}.enabled", .{req.new_name})) |k| self.kv.seed(k, "false") catch {} else |_| {}
+
+        // Copy all `<source_name>.<key>` UCI config entries into `<new_name>.<key>`
+        var src_pfx_buf: [96]u8 = undefined;
+        if (std.fmt.bufPrint(&src_pfx_buf, "{s}.", .{req.source_name})) |src_pfx| {
+            const KvPair = struct { k: []u8, v: []u8 };
+            var copied: std.ArrayListUnmanaged(KvPair) = .empty;
+            defer {
+                for (copied.items) |pair| {
+                    self.gpa.free(pair.k);
+                    self.gpa.free(pair.v);
+                }
+                copied.deinit(self.gpa);
+            }
+
+            self.kv.rwlock.lockShared();
+            var it = self.kv.entries.iterator();
+            while (it.next()) |kv| {
+                if (!std.mem.startsWith(u8, kv.key_ptr.*, src_pfx)) continue;
+                const suffix = kv.key_ptr.*[src_pfx.len..];
+                const new_k = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ req.new_name, suffix }) catch continue;
+                const new_v = self.gpa.dupe(u8, kv.value_ptr.*) catch {
+                    self.gpa.free(new_k);
+                    continue;
+                };
+                copied.append(self.gpa, .{ .k = new_k, .v = new_v }) catch {
+                    self.gpa.free(new_k);
+                    self.gpa.free(new_v);
+                };
+            }
+            self.kv.rwlock.unlockShared();
+
+            for (copied.items) |pair| {
+                self.kv.seed(pair.k, pair.v) catch {};
+            }
         } else |_| {}
 
         return formatRegisteredSummaryLocked(self, reg, out_summary);

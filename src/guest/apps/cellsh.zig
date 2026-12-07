@@ -144,9 +144,13 @@ fn svcHelp() void {
         \\svc — Cellaris Service Manager (manifest-driven, backed by UPI v1 + UCI v1)
         \\  svc list | ls                           List all kernel & Wasm services
         \\  svc status <name|sid>                   Show detailed status, metrics & recent logs
-        \\  svc register <mod.wasm> [--name <n>]    Register a service from its embedded manifest
-        \\      [--daemon|--oneshot] [--restart <p>]
-        \\  svc inspect | show <mod.wasm | name>    Show embedded manifest, bindings & config
+        \\  svc register <mod> [--name <n>]         Register a service from its embedded manifest
+        \\      [--daemon|--oneshot] [--restart <p>] [--bind <port>=<uri>[@<sc>]...]
+        \\      [--set <key>=<val>...] [--start] [&]
+        \\  svc clone <src> <new_id>                Clone registered service with new ID & overrides
+        \\      [--daemon|--oneshot] [--restart <p>] [--bind <port>=<uri>[@<sc>]...]
+        \\      [--set <key>=<val>...] [--no-start] [&]
+        \\  svc inspect | show <mod | name>         Show embedded manifest, bindings & config
         \\  svc bind <svc> <port> <uri>             Wire dependency port to a provider URI
         \\      [--scope <sc>] [--rights <spec>]    Example: svc bind my-fs logs ufsi://logs
         \\  svc unbind <svc> <port>                 Remove binding for a dependency port
@@ -183,6 +187,8 @@ fn cmdSvc(args: [][]const u8) void {
         svcStatus(rest);
     } else if (std.mem.eql(u8, sub, "register")) {
         svcRegister(rest);
+    } else if (std.mem.eql(u8, sub, "clone")) {
+        svcClone(rest);
     } else if (std.mem.eql(u8, sub, "inspect") or std.mem.eql(u8, sub, "show")) {
         svcInspect(rest);
     } else if (std.mem.eql(u8, sub, "bind")) {
@@ -642,13 +648,104 @@ fn normalizeModPath(raw: []const u8, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "/{s}", .{raw}) catch raw;
 }
 
+const InlineBind = struct {
+    port: []const u8,
+    uri: []const u8,
+    scope: []const u8,
+};
+
+const InlineSet = struct {
+    key: []const u8,
+    val: []const u8,
+};
+
+fn parseInlineBind(spec: []const u8) ?InlineBind {
+    const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return null;
+    const port = spec[0..eq];
+    const rhs = spec[eq + 1 ..];
+    if (port.len == 0 or rhs.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, rhs, '@')) |at| {
+        const uri = rhs[0..at];
+        const sc = rhs[at + 1 ..];
+        if (uri.len == 0 or sc.len == 0) return null;
+        return .{ .port = port, .uri = uri, .scope = sc };
+    }
+    return .{ .port = port, .uri = rhs, .scope = "*" };
+}
+
+fn parseInlineSet(spec: []const u8) ?InlineSet {
+    const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return null;
+    const key = spec[0..eq];
+    if (key.len == 0) return null;
+    return .{ .key = key, .val = spec[eq + 1 ..] };
+}
+
+fn applyInlineOverridesAndStart(
+    proc: cellaris.UpiClient,
+    svc_name: []const u8,
+    binds: []const InlineBind,
+    sets: []const InlineSet,
+    do_start: bool,
+    background_flag: bool,
+) void {
+    var bbuf: [1024]u8 = undefined;
+    for (binds) |b| {
+        const out = proc.bind(.{
+            .service_name = svc_name,
+            .port_name = b.port,
+            .target_uri = b.uri,
+            .scope = b.scope,
+        }, &bbuf) catch |err| {
+            g_con.printFmt("bind {s}.{s} -> {s} failed: {s}\n", .{ svc_name, b.port, b.uri, @errorName(err) });
+            return;
+        };
+        g_con.write(out) catch {};
+    }
+
+    if (sets.len > 0) {
+        const cfg = g_uci orelse {
+            g_con.write("error: no UCI capability for --set\n") catch {};
+            return;
+        };
+        var kbuf: [128]u8 = undefined;
+        for (sets) |kv| {
+            const full_k = std.fmt.bufPrint(&kbuf, "{s}.{s}", .{ svc_name, kv.key }) catch continue;
+            cfg.set(full_k, kv.val) catch |err| {
+                g_con.printFmt("set {s} failed: {s}\n", .{ full_k, @errorName(err) });
+                return;
+            };
+            g_con.printFmt("{s} = {s}\n", .{ full_k, kv.val });
+        }
+    }
+
+    if (!do_start) return;
+
+    const sid = proc.startUnit(svc_name) catch |err| {
+        g_con.printFmt("start '{s}' failed: {s} (check 'svc inspect {s}' for unbound required ports)\n", .{
+            svc_name, @errorName(err), svc_name,
+        });
+        return;
+    };
+    var ibuf: [1024]u8 = undefined;
+    const info = proc.info(sid, &ibuf) catch null;
+    if (background_flag or (info != null and info.?.kind == .daemon)) {
+        g_con.printFmt("[started service={s} sid={d} kind={s}]\n", .{
+            svc_name,
+            sid,
+            if (info) |inf| @tagName(inf.kind) else "daemon",
+        });
+    } else {
+        waitAndReport(proc, sid);
+    }
+}
+
 fn svcRegister(args: [][]const u8) void {
     const proc = g_upi orelse {
         g_con.write("error: no UPI capability\n") catch {};
         return;
     };
     if (args.len < 1) {
-        g_con.write("usage: svc register <module.wasm> [--name <name>] [--daemon|--oneshot] [--restart <pol>]\n") catch {};
+        g_con.write("usage: svc register <module> [--name <name>] [--daemon|--oneshot] [--restart <pol>] [--bind <port>=<uri>[@<sc>]...] [--set <k>=<v>...] [--start] [&]\n") catch {};
         return;
     }
 
@@ -657,6 +754,12 @@ fn svcRegister(args: [][]const u8) void {
     var name: []const u8 = defaultNameFromModule(mod_path);
     var kind_hint: u8 = 0;
     var restart_hint: u8 = 0;
+    var do_start = false;
+    var background = false;
+    var binds_buf: [upi.max_grants]InlineBind = undefined;
+    var bind_count: usize = 0;
+    var sets_buf: [16]InlineSet = undefined;
+    var set_count: usize = 0;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -668,6 +771,32 @@ fn svcRegister(args: [][]const u8) void {
             kind_hint = 1;
         } else if (std.mem.eql(u8, a, "--daemon")) {
             kind_hint = 2;
+        } else if (std.mem.eql(u8, a, "--start")) {
+            do_start = true;
+        } else if (std.mem.eql(u8, a, "&")) {
+            background = true;
+        } else if (std.mem.eql(u8, a, "--bind") and i + 1 < args.len) {
+            i += 1;
+            if (bind_count >= binds_buf.len) {
+                g_con.write("error: too many --bind overrides\n") catch {};
+                return;
+            }
+            binds_buf[bind_count] = parseInlineBind(args[i]) orelse {
+                g_con.printFmt("error: invalid --bind '{s}' (expected <port>=<uri>[@<scope>])\n", .{args[i]});
+                return;
+            };
+            bind_count += 1;
+        } else if (std.mem.eql(u8, a, "--set") and i + 1 < args.len) {
+            i += 1;
+            if (set_count >= sets_buf.len) {
+                g_con.write("error: too many --set overrides\n") catch {};
+                return;
+            }
+            sets_buf[set_count] = parseInlineSet(args[i]) orelse {
+                g_con.printFmt("error: invalid --set '{s}' (expected <key>=<value>)\n", .{args[i]});
+                return;
+            };
+            set_count += 1;
         } else if (std.mem.eql(u8, a, "--restart") and i + 1 < args.len) {
             i += 1;
             const rp = parseRestartPolicy(args[i]) orelse {
@@ -696,6 +825,96 @@ fn svcRegister(args: [][]const u8) void {
         return;
     };
     g_con.write(summary) catch {};
+
+    applyInlineOverridesAndStart(proc, name, binds_buf[0..bind_count], sets_buf[0..set_count], do_start, background);
+}
+
+fn svcClone(args: [][]const u8) void {
+    const proc = g_upi orelse {
+        g_con.write("error: no UPI capability\n") catch {};
+        return;
+    };
+    if (args.len < 2) {
+        g_con.write("usage: svc clone <source_service> <new_id> [--daemon|--oneshot] [--restart <pol>] [--bind <port>=<uri>[@<sc>]...] [--set <k>=<v>...] [--no-start] [&]\n") catch {};
+        return;
+    }
+
+    const src_name = args[0];
+    const new_name = args[1];
+    var kind_hint: u8 = 0;
+    var restart_hint: u8 = 0;
+    var do_start = true;
+    var background = false;
+    var binds_buf: [upi.max_grants]InlineBind = undefined;
+    var bind_count: usize = 0;
+    var sets_buf: [16]InlineSet = undefined;
+    var set_count: usize = 0;
+
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--oneshot")) {
+            kind_hint = 1;
+        } else if (std.mem.eql(u8, a, "--daemon")) {
+            kind_hint = 2;
+        } else if (std.mem.eql(u8, a, "--no-start")) {
+            do_start = false;
+        } else if (std.mem.eql(u8, a, "--start")) {
+            do_start = true;
+        } else if (std.mem.eql(u8, a, "&")) {
+            background = true;
+        } else if (std.mem.eql(u8, a, "--bind") and i + 1 < args.len) {
+            i += 1;
+            if (bind_count >= binds_buf.len) {
+                g_con.write("error: too many --bind overrides\n") catch {};
+                return;
+            }
+            binds_buf[bind_count] = parseInlineBind(args[i]) orelse {
+                g_con.printFmt("error: invalid --bind '{s}' (expected <port>=<uri>[@<scope>])\n", .{args[i]});
+                return;
+            };
+            bind_count += 1;
+        } else if (std.mem.eql(u8, a, "--set") and i + 1 < args.len) {
+            i += 1;
+            if (set_count >= sets_buf.len) {
+                g_con.write("error: too many --set overrides\n") catch {};
+                return;
+            }
+            sets_buf[set_count] = parseInlineSet(args[i]) orelse {
+                g_con.printFmt("error: invalid --set '{s}' (expected <key>=<value>)\n", .{args[i]});
+                return;
+            };
+            set_count += 1;
+        } else if (std.mem.eql(u8, a, "--restart") and i + 1 < args.len) {
+            i += 1;
+            const rp = parseRestartPolicy(args[i]) orelse {
+                g_con.printFmt("error: invalid restart policy '{s}'\n", .{args[i]});
+                return;
+            };
+            restart_hint = switch (rp) {
+                .never => 1,
+                .on_failure => 2,
+                .always => 3,
+            };
+        } else {
+            g_con.printFmt("error: unknown flag '{s}'\n", .{a});
+            return;
+        }
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    const summary = proc.cloneUnit(.{
+        .kind_hint = kind_hint,
+        .restart_hint = restart_hint,
+        .source_name = src_name,
+        .new_name = new_name,
+    }, &out_buf) catch |err| {
+        g_con.printFmt("svc clone failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    g_con.write(summary) catch {};
+
+    applyInlineOverridesAndStart(proc, new_name, binds_buf[0..bind_count], sets_buf[0..set_count], do_start, background);
 }
 
 fn svcInspect(args: [][]const u8) void {

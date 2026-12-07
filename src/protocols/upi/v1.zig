@@ -89,6 +89,7 @@ pub const Opcode = enum(u16) {
     load_module = 16,
     unload_module = 17,
     list_modules = 18,
+    clone_unit = 19,
 };
 
 pub const CapGrant = struct {
@@ -109,6 +110,15 @@ pub const RegisterRequest = struct {
     restart_hint: u8 = 0,
     name: []const u8,
     module_path: []const u8,
+};
+
+pub const CloneRequest = struct {
+    /// 0 = keep source kind, 1 = oneshot, 2 = daemon
+    kind_hint: u8 = 0,
+    /// 0 = keep source restart policy, 1 = never, 2 = on_failure, 3 = always
+    restart_hint: u8 = 0,
+    source_name: []const u8,
+    new_name: []const u8,
 };
 
 pub const BindRequest = struct {
@@ -211,6 +221,7 @@ pub const Request = union(Opcode) {
     load_module: struct { path: []const u8, alias: []const u8 = "" },
     unload_module: struct { name: []const u8 },
     list_modules: void,
+    clone_unit: CloneRequest,
 };
 
 pub const DecodedRequest = union(Opcode) {
@@ -232,6 +243,7 @@ pub const DecodedRequest = union(Opcode) {
     load_module: struct { path: []const u8, alias: []const u8 },
     unload_module: struct { name: []const u8 },
     list_modules: void,
+    clone_unit: CloneRequest,
 };
 
 pub const Result = union(Opcode) {
@@ -253,6 +265,7 @@ pub const Result = union(Opcode) {
     load_module: []const u8,
     unload_module: void,
     list_modules: []const u8,
+    clone_unit: []const u8,
 };
 
 pub const DecodeError = error{
@@ -357,6 +370,14 @@ pub fn encodeRequest(req: Request, out: []u8) wire.Encoder.Error![]u8 {
             try e.bytes(r.name);
         },
         .list_modules => {},
+        .clone_unit => |r| {
+            try e.int(u8, r.kind_hint);
+            try e.int(u8, r.restart_hint);
+            try e.int(u16, @intCast(r.source_name.len));
+            try e.bytes(r.source_name);
+            try e.int(u16, @intCast(r.new_name.len));
+            try e.bytes(r.new_name);
+        },
     }
     return e.written();
 }
@@ -530,6 +551,22 @@ pub fn decodeRequest(opcode: u16, payload: []const u8) DecodeError!DecodedReques
             break :blk .{ .unload_module = .{ .name = name } };
         },
         .list_modules => .list_modules,
+        .clone_unit => blk: {
+            const kind_hint = try d.int(u8);
+            const restart_hint = try d.int(u8);
+            const slen = try d.int(u16);
+            const src = try d.take(slen);
+            if (!auth.validSubject(src)) return error.InvalidArgument;
+            const nlen = try d.int(u16);
+            const dst = try d.take(nlen);
+            if (!auth.validSubject(dst)) return error.InvalidArgument;
+            break :blk .{ .clone_unit = .{
+                .kind_hint = kind_hint,
+                .restart_hint = restart_hint,
+                .source_name = src,
+                .new_name = dst,
+            } };
+        },
     };
     try d.finish();
     return req;
@@ -631,6 +668,10 @@ pub fn encodeResult(res: Result, out: []u8) wire.Encoder.Error![]u8 {
             try e.int(u32, @intCast(txt.len));
             try e.bytes(txt);
         },
+        .clone_unit => |txt| {
+            try e.int(u32, @intCast(txt.len));
+            try e.bytes(txt);
+        },
     }
     return e.written();
 }
@@ -704,6 +745,11 @@ pub fn decodeResult(op: Opcode, payload: []const u8) DecodeError!Result {
             const n = try d.int(u32);
             if (n > max_logs_chunk) return error.Malformed;
             break :blk .{ .list_modules = try d.take(n) };
+        },
+        .clone_unit => blk: {
+            const n = try d.int(u32);
+            if (n > max_logs_chunk) return error.Malformed;
+            break :blk .{ .clone_unit = try d.take(n) };
         },
     };
     try d.finish();

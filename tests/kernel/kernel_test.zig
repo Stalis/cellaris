@@ -1051,3 +1051,169 @@ test "cellsh.wasm: svc modules, svc load, svc register kmod://ramfs, and svc unl
     try std.testing.expect(std.mem.indexOf(u8, out, "Native C99 cmod via cellsh!") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "unloaded module 'sh-cmem'") != null);
 }
+
+test "Kernel.cloneService: clones Wasm and native services with independent ports, copied config, and overrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const kern = try kernel_mod.Kernel.initFreestanding(gpa, .{});
+    defer kern.deinit();
+
+    const fs_srv_bytes = try readFile(gpa, io, build_options.file_server_wasm_path);
+    defer gpa.free(fs_srv_bytes);
+    const fs_rdr_bytes = try readFile(gpa, io, build_options.fs_reader_wasm_path);
+    defer gpa.free(fs_rdr_bytes);
+
+    try kern.installModule("/file-server.wasm", fs_srv_bytes);
+    try kern.installModule("/fs-reader.wasm", fs_rdr_bytes);
+    try kern.installModule("/clone-data.txt", "Data served from cloned instance!");
+
+    const vol1 = try kern.createVolume("logs1");
+    const vol2 = try kern.createVolume("logs2");
+
+    var txt_buf: [2048]u8 = undefined;
+
+    // 1. Register & configure source Wasm service `fs-a`
+    _ = try kern.registerService(.{ .name = "fs-a", .module_path = "/file-server.wasm" }, &txt_buf);
+    _ = try kern.bindPort(.{ .service_name = "fs-a", .port_name = "logs", .target_uri = "ufsi://logs1" }, &txt_buf);
+    try kern.seedConfig("fs-a.log_file", "/audit-a.log");
+    try kern.seedConfig("fs-a.extra_tag", "inherited-value");
+
+    // Reject invalid clones: same name or missing source
+    try std.testing.expectError(error.InvalidArgument, kern.cloneService(.{
+        .source_name = "fs-a",
+        .new_name = "fs-a",
+    }, &txt_buf));
+    try std.testing.expectError(error.NotFound, kern.cloneService(.{
+        .source_name = "nonexistent",
+        .new_name = "fs-x",
+    }, &txt_buf));
+
+    // 2. Clone `fs-a` -> `fs-b`: inherits bindings (`default`, `logs`) and UCI keys (`extra_tag`, `log_file`)
+    const clone_out = try kern.cloneService(.{
+        .source_name = "fs-a",
+        .new_name = "fs-b",
+    }, &txt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, clone_out, "ufsi://fs-b/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clone_out, "logs (ufsi/v1 wl) -> ufsi://logs1") != null);
+
+    // Verify UCI config was copied from `fs-a.*` to `fs-b.*`
+    var vbuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("inherited-value", kern.copyKvDirect("fs-b.extra_tag", &vbuf).?);
+    try std.testing.expectEqualStrings("/audit-a.log", kern.copyKvDirect("fs-b.log_file", &vbuf).?);
+
+    // Override `fs-b`'s `logs` binding and `log_file` config independently of `fs-a`
+    _ = try kern.bindPort(.{ .service_name = "fs-b", .port_name = "logs", .target_uri = "ufsi://logs2" }, &txt_buf);
+    try kern.seedConfig("fs-b.log_file", "/audit-b.log");
+    // Confirm `fs-a`'s config remained untouched
+    try std.testing.expectEqualStrings("/audit-a.log", kern.copyKvDirect("fs-a.log_file", &vbuf).?);
+
+    // 3. Start BOTH `fs-a` and `fs-b` concurrently
+    const sid_a = try kern.startRegisteredService("fs-a");
+    const sid_b = try kern.startRegisteredService("fs-b");
+
+    // Read through `fs-b` using `fs-reader.wasm`
+    _ = try kern.registerService(.{ .name = "rdr-b", .module_path = "/fs-reader.wasm" }, &txt_buf);
+    _ = try kern.bindPort(.{ .service_name = "rdr-b", .port_name = "default", .target_uri = "ufsi://fs-b/output" }, &txt_buf);
+    try kern.seedConfig("rdr-b.path", "/clone-data.txt");
+
+    const rdr_sid = try kern.startRegisteredService("rdr-b");
+    const rdr_res = try kern.waitService(rdr_sid);
+    try std.testing.expectEqual(@as(i32, 0), rdr_res.exit_code);
+    const rdr_logs = try kern.copyLogs(gpa, rdr_sid);
+    defer gpa.free(rdr_logs);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_logs, "Data served from cloned instance!") != null);
+
+    // `fs-a` wrote only to `vol1:/audit-a.log` (START only), while `fs-b` wrote read audit to `vol2:/audit-b.log`
+    try std.testing.expect(vol1.stat("/audit-a.log").exists);
+    try std.testing.expect(!vol1.stat("/audit-b.log").exists);
+    try std.testing.expect(vol2.stat("/audit-b.log").exists);
+    try std.testing.expect(!vol2.stat("/audit-a.log").exists);
+
+    // 4. Clone a native static kernel module (`kmod://c-memfs`) into a second independent native instance
+    _ = try kern.registerService(.{ .name = "c-orig", .module_path = "kmod://c-memfs" }, &txt_buf);
+    _ = try kern.cloneService(.{ .source_name = "c-orig", .new_name = "c-clone" }, &txt_buf);
+    const c_clone_sid = try kern.startRegisteredService("c-clone");
+    _ = kern.step();
+
+    _ = try kern.cloneService(.{ .source_name = "rdr-b", .new_name = "rdr-c" }, &txt_buf);
+    _ = try kern.bindPort(.{ .service_name = "rdr-c", .port_name = "default", .target_uri = "ufsi://c-clone/output" }, &txt_buf);
+    const rdr_c_sid = try kern.startRegisteredService("rdr-c");
+    const rdr_c_res = try kern.waitService(rdr_c_sid);
+    try std.testing.expectEqual(@as(i32, 0), rdr_c_res.exit_code);
+    const rdr_c_logs = try kern.copyLogs(gpa, rdr_c_sid);
+    defer gpa.free(rdr_c_logs);
+    try std.testing.expect(std.mem.indexOf(u8, rdr_c_logs, "Data served from cloned instance!") != null);
+
+    try kern.stopService(c_clone_sid);
+    _ = try kern.waitService(c_clone_sid);
+    try kern.stopService(sid_b);
+    _ = try kern.waitService(sid_b);
+    try kern.stopService(sid_a);
+    _ = try kern.waitService(sid_a);
+}
+
+test "cellsh.wasm: svc register --bind/--set/--start and svc clone with overrides end-to-end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script =
+        \\write /multi.txt Multi-instance Cellaris clone works!
+        \\svc volume create v1
+        \\svc volume create v2
+        \\svc register file-server.wasm --name fs1 --bind logs=ufsi://v1 --set log_file=/a1.log --set env=prod --start
+        \\svc clone fs1 fs2 --bind logs=ufsi://v2 --set log_file=/a2.log
+        \\svc clone fs1 fs3 --no-start
+        \\svc inspect fs2
+        \\svc providers
+        \\svc register fs-reader.wasm --name rdr2 --bind default=ufsi://fs2/output --set path=/multi.txt --start
+        \\svc stop fs2
+        \\svc stop fs1
+        \\exit
+        \\
+    ;
+
+    const con = try cellaris.uconi_srv.ConsoleService.init(gpa, io, .{ .memory = script });
+    defer con.deinit();
+
+    const kern = try kernel_mod.Kernel.init(gpa, io, .{ .console = con });
+    defer kern.deinit();
+
+    const mods = [_]struct { path: []const u8, bin: []const u8 }{
+        .{ .path = "/cellsh.wasm", .bin = build_options.cellsh_wasm_path },
+        .{ .path = "/file-server.wasm", .bin = build_options.file_server_wasm_path },
+        .{ .path = "/fs-reader.wasm", .bin = build_options.fs_reader_wasm_path },
+    };
+    for (mods) |m| {
+        const bytes = try readFile(gpa, io, m.bin);
+        defer gpa.free(bytes);
+        try kern.installModule(m.path, bytes);
+    }
+
+    const cellsh_sid = try kern.spawnService(.{
+        .kind = .daemon,
+        .restart_policy = .never,
+        .fuel = 0,
+        .name = "cellsh",
+        .module_path = "/cellsh.wasm",
+        .grants = &.{
+            .{ .interface = .uconi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .upi, .rights = auth.Rights.all, .scope = "*" },
+            .{ .interface = .ufsi, .rights = auth.Rights.read_write, .scope = "*" },
+            .{ .interface = .uci, .rights = auth.Rights.all, .scope = "*" },
+        },
+    });
+    const wres = try kern.waitService(cellsh_sid);
+    try std.testing.expectEqual(@as(i32, 0), wres.exit_code);
+
+    const out = try con.capturedOutput(gpa);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bound fs1.logs -> ufsi://v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bound fs2.logs -> ufsi://v2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "- env = prod") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "- log_file = /a2.log") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ufsi://fs1/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ufsi://fs2/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ufsi://fs3/output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Multi-instance Cellaris clone works!") != null);
+}
