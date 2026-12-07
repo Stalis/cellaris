@@ -1217,3 +1217,49 @@ test "cellsh.wasm: svc register --bind/--set/--start and svc clone with override
     try std.testing.expect(std.mem.indexOf(u8, out, "ufsi://fs3/output") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Multi-instance Cellaris clone works!") != null);
 }
+
+test "all guest Wasm binaries and AssemblyScript manifest carry valid embedded cellaris.manifest sections" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const apps = [_]struct { expected_id: []const u8, path: []const u8 }{
+        .{ .expected_id = "cellsh", .path = build_options.cellsh_wasm_path },
+        .{ .expected_id = "ufsi-app", .path = build_options.ufsi_app_wasm_path },
+        .{ .expected_id = "uci-app", .path = build_options.uci_app_wasm_path },
+        .{ .expected_id = "uti-app", .path = build_options.uti_app_wasm_path },
+        .{ .expected_id = "upi-app", .path = build_options.upi_app_wasm_path },
+        .{ .expected_id = "http-server", .path = build_options.http_server_wasm_path },
+        .{ .expected_id = "file-server", .path = build_options.file_server_wasm_path },
+        .{ .expected_id = "fs-reader", .path = build_options.fs_reader_wasm_path },
+    };
+
+    for (apps) |app| {
+        const bytes = try readFile(gpa, io, app.path);
+        defer gpa.free(bytes);
+
+        const raw_toml = cellaris.wasm.module.extractManifestToml(bytes) orelse return error.TestUnexpectedResult;
+        const parsed = try cellaris.manifest.parse(raw_toml);
+        try std.testing.expectEqualStrings(app.expected_id, parsed.id());
+
+        // Ensure Wasm module still validates cleanly with the custom section present
+        var mod = try cellaris.wasm.module.parseAndVerify(gpa, bytes, .{});
+        defer mod.deinit();
+    }
+
+    // Validate AssemblyScript manifest TOML directly
+    const ts_toml = try readFile(gpa, io, build_options.ts_manifest_path);
+    defer gpa.free(ts_toml);
+    const ts_parsed = try cellaris.manifest.parse(ts_toml);
+    try std.testing.expectEqualStrings("ts-http-server", ts_parsed.id());
+    try std.testing.expectEqual(@as(usize, 3), ts_parsed.depends().len);
+
+    // If `guests/ts/build/ts-http-server.wasm` has been built with Bun, verify its embedded section too
+    if (std.Io.Dir.cwd().readFileAlloc(io, "guests/ts/build/ts-http-server.wasm", gpa, .limited(4 * 1024 * 1024))) |ts_wasm| {
+        defer gpa.free(ts_wasm);
+        const raw = cellaris.wasm.module.extractManifestToml(ts_wasm) orelse return error.TestUnexpectedResult;
+        const m = try cellaris.manifest.parse(raw);
+        try std.testing.expectEqualStrings("ts-http-server", m.id());
+        var mod = try cellaris.wasm.module.parseAndVerify(gpa, ts_wasm, .{});
+        defer mod.deinit();
+    } else |_| {}
+}

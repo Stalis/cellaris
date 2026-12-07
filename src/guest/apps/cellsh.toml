@@ -1,0 +1,30 @@
+id = "cellsh"
+description = "Interactive Cellaris service shell"
+kind = "daemon"
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "uconi"
+  version = "v1"
+  capabilities = [ "uconi:Read", "uconi:Write" ]
+
+[[depends.optional]]
+port = "proc"
+  [depends.optional.protocol]
+  id = "upi"
+  version = "v1"
+  capabilities = [ "upi:Admin" ]
+
+[[depends.optional]]
+port = "fs"
+  [depends.optional.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [ "ufsi:Read", "ufsi:Write", "ufsi:Traverse", "ufsi:Delete" ]
+
+[[depends.optional]]
+port = "config"
+  [depends.optional.protocol]
+  id = "uci"
+  version = "v1"
+  capabilities = [ "uci:Admin" ]

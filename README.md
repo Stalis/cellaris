@@ -208,7 +208,7 @@ flowchart LR
     SRC["src/ (Zig Core, Services, Wasm VM, Arch)"]
     CMOD_SRC["src/modules/c_memfs/c_memfs.c<br/>+ include/cellaris_kmod.h"]
     GUEST_SRC["src/guest/apps/*.zig + *.toml"]
-    TS_SRC["guests/ts/assembly/*.ts"]
+    TS_SRC["guests/ts/assembly/*.ts + manifest.toml"]
   end
 
   EMBED["embed-manifest tool<br/>(validates TOML -> Wasm custom section)"]
@@ -234,7 +234,7 @@ flowchart LR
   SRC --> HOST_BINS
   CMOD_SRC --> HOST_CMOD
   CMOD_SRC --> ARM_CMOD
-  TS_SRC -- "bun run --cwd guests/ts build" --> TS_WASM["ts-http-server.wasm"]
+  TS_SRC -- "bun run --cwd guests/ts build<br/>(+ embed-manifest.mjs)" --> TS_WASM["ts-http-server.wasm"]
 
   SRC --> KERNEL_ELF
   WASM_OUT --> KERNEL_ELF
@@ -312,7 +312,7 @@ cellaris/
 | `zig build test-qemu` | Runs automated end-to-end bare-metal `aarch64` QEMU smoke test (verifies `heap used: 0 bytes`) |
 | `zig build test-qemu -Dhvf=true` | Same automated QEMU smoke test accelerated with macOS HVF |
 | `./scripts/run_demos.sh` | Runs multi-process Unix socket, TCP loopback, and concurrent out-of-order UFSI demos |
-| `bun install --cwd guests/ts && bun run --cwd guests/ts build` | Compiles the 6.5 KiB AssemblyScript HTTP/1.1 server (`guests/ts/build/ts-http-server.wasm`) |
+| `bun install --cwd guests/ts && bun run --cwd guests/ts build` | Compiles the AssemblyScript HTTP/1.1 server and embeds `guests/ts/manifest.toml` (`guests/ts/build/ts-http-server.wasm`) |
 
 ---
 

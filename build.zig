@@ -125,96 +125,70 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const ufsi_guest_wasm = b.addExecutable(.{
-        .name = "ufsi-app",
+    // Build-time manifest embedder tool (inserts validated TOML into Wasm custom section "cellaris.manifest").
+    // Installed to `zig-out/bin/embed-manifest` so external languages (Rust, C, TinyGo, AssemblyScript) can reuse it.
+    const embed_manifest_exe = b.addExecutable(.{
+        .name = "embed-manifest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/ufsi_app.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/tools/embed_manifest.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
             .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
+                .{ .name = "manifest", .module = b.createModule(.{
+                    .root_source_file = b.path("src/protocols/core/manifest.zig"),
+                    .target = b.graph.host,
+                }) },
             },
         }),
     });
-    ufsi_guest_wasm.entry = .disabled;
-    ufsi_guest_wasm.rdynamic = true;
-    b.installArtifact(ufsi_guest_wasm);
+    b.installArtifact(embed_manifest_exe);
 
-    const uci_guest_wasm = b.addExecutable(.{
-        .name = "uci-app",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/uci_app.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    uci_guest_wasm.entry = .disabled;
-    uci_guest_wasm.rdynamic = true;
-    b.installArtifact(uci_guest_wasm);
+    const addManifestWasm = struct {
+        fn call(
+            bld: *std.Build,
+            wtarget: std.Build.ResolvedTarget,
+            sdk_mod: *std.Build.Module,
+            embedder: *std.Build.Step.Compile,
+            name: []const u8,
+            zig_src: []const u8,
+            toml_src: []const u8,
+        ) std.Build.LazyPath {
+            const raw_name = bld.fmt("{s}-raw", .{name});
+            const raw = bld.addExecutable(.{
+                .name = raw_name,
+                .root_module = bld.createModule(.{
+                    .root_source_file = bld.path(zig_src),
+                    .target = wtarget,
+                    .optimize = .ReleaseSmall,
+                    .imports = &.{
+                        .{ .name = "cellaris_guest", .module = sdk_mod },
+                    },
+                }),
+            });
+            raw.entry = .disabled;
+            raw.rdynamic = true;
 
-    const uti_guest_wasm = b.addExecutable(.{
-        .name = "uti-app",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/uti_app.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    uti_guest_wasm.entry = .disabled;
-    uti_guest_wasm.rdynamic = true;
-    b.installArtifact(uti_guest_wasm);
+            const embed_step = bld.addRunArtifact(embedder);
+            embed_step.addArtifactArg(raw);
+            embed_step.addFileArg(bld.path(toml_src));
+            const out_name = bld.fmt("{s}.wasm", .{name});
+            const out_wasm = embed_step.addOutputFileArg(out_name);
+            bld.getInstallStep().dependOn(&bld.addInstallBinFile(out_wasm, out_name).step);
+            return out_wasm;
+        }
+    }.call;
 
-    const http_server_wasm = b.addExecutable(.{
-        .name = "http-server",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/http_server.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    http_server_wasm.entry = .disabled;
-    http_server_wasm.rdynamic = true;
-    b.installArtifact(http_server_wasm);
+    // All userland Wasm apps carry a compile-time validated "cellaris.manifest" custom section.
+    const ufsi_guest_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "ufsi-app", "src/guest/apps/ufsi_app.zig", "src/guest/apps/ufsi_app.toml");
+    const uci_guest_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "uci-app", "src/guest/apps/uci_app.zig", "src/guest/apps/uci_app.toml");
+    const uti_guest_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "uti-app", "src/guest/apps/uti_app.zig", "src/guest/apps/uti_app.toml");
+    const http_server_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "http-server", "src/guest/apps/http_server.zig", "src/guest/apps/http_server.toml");
+    const upi_guest_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "upi-app", "src/guest/apps/upi_app.zig", "src/guest/apps/upi_app.toml");
+    const cellsh_guest_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "cellsh", "src/guest/apps/cellsh.zig", "src/guest/apps/cellsh.toml");
+    const file_server_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "file-server", "src/guest/apps/file_server.zig", "src/guest/apps/file_server.toml");
+    const fs_reader_wasm = addManifestWasm(b, wasm_target, guest_sdk_mod, embed_manifest_exe, "fs-reader", "src/guest/apps/fs_reader.zig", "src/guest/apps/fs_reader.toml");
 
-    const upi_guest_wasm = b.addExecutable(.{
-        .name = "upi-app",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/upi_app.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    upi_guest_wasm.entry = .disabled;
-    upi_guest_wasm.rdynamic = true;
-    b.installArtifact(upi_guest_wasm);
-
-    const cellsh_guest_wasm = b.addExecutable(.{
-        .name = "cellsh",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/cellsh.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    cellsh_guest_wasm.entry = .disabled;
-    cellsh_guest_wasm.rdynamic = true;
-    b.installArtifact(cellsh_guest_wasm);
-
+    // Internal negative test fixtures (not installed)
     const deadlock_guest_wasm = b.addExecutable(.{
         .name = "deadlock-app",
         .root_module = b.createModule(.{
@@ -239,64 +213,6 @@ pub fn build(b: *std.Build) void {
     });
     rogue_guest_wasm.entry = .disabled;
     rogue_guest_wasm.rdynamic = true;
-
-    // Build-time manifest embedder tool (inserts validated TOML into Wasm custom section "cellaris.manifest")
-    const embed_manifest_exe = b.addExecutable(.{
-        .name = "embed-manifest",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tools/embed_manifest.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "manifest", .module = b.createModule(.{
-                    .root_source_file = b.path("src/protocols/core/manifest.zig"),
-                    .target = b.graph.host,
-                }) },
-            },
-        }),
-    });
-
-    // Manifest-driven Wasm service: file-server.wasm (provides ufsi/v1 "output", depends on "default" + "logs" + optional "web-api")
-    const file_server_raw = b.addExecutable(.{
-        .name = "file-server-raw",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/file_server.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    file_server_raw.entry = .disabled;
-    file_server_raw.rdynamic = true;
-
-    const embed_file_server = b.addRunArtifact(embed_manifest_exe);
-    embed_file_server.addArtifactArg(file_server_raw);
-    embed_file_server.addFileArg(b.path("src/guest/apps/file_server.toml"));
-    const file_server_wasm = embed_file_server.addOutputFileArg("file-server.wasm");
-    b.getInstallStep().dependOn(&b.addInstallBinFile(file_server_wasm, "file-server.wasm").step);
-
-    // Manifest-driven Wasm consumer: fs-reader.wasm (depends on "default" ufsi/v1 read+traverse)
-    const fs_reader_raw = b.addExecutable(.{
-        .name = "fs-reader-raw",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/guest/apps/fs_reader.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .imports = &.{
-                .{ .name = "cellaris_guest", .module = guest_sdk_mod },
-            },
-        }),
-    });
-    fs_reader_raw.entry = .disabled;
-    fs_reader_raw.rdynamic = true;
-
-    const embed_fs_reader = b.addRunArtifact(embed_manifest_exe);
-    embed_fs_reader.addArtifactArg(fs_reader_raw);
-    embed_fs_reader.addFileArg(b.path("src/guest/apps/fs_reader.toml"));
-    const fs_reader_wasm = embed_fs_reader.addOutputFileArg("fs-reader.wasm");
-    b.getInstallStep().dependOn(&b.addInstallBinFile(fs_reader_wasm, "fs-reader.wasm").step);
 
     // -------------------------------------------------------------------------
     // Bare-Metal aarch64 Kernel (`zig-out/bin/cellaris-kernel.elf`, QEMU `virt`)
@@ -358,11 +274,11 @@ pub fn build(b: *std.Build) void {
         },
     });
     kernel_root_mod.addAssemblyFile(b.path("src/arch/aarch64/boot.S"));
-    kernel_root_mod.addAnonymousImport("cellsh.wasm", .{ .root_source_file = cellsh_guest_wasm.getEmittedBin() });
-    kernel_root_mod.addAnonymousImport("ufsi-app.wasm", .{ .root_source_file = ufsi_guest_wasm.getEmittedBin() });
-    kernel_root_mod.addAnonymousImport("uci-app.wasm", .{ .root_source_file = uci_guest_wasm.getEmittedBin() });
-    kernel_root_mod.addAnonymousImport("uti-app.wasm", .{ .root_source_file = uti_guest_wasm.getEmittedBin() });
-    kernel_root_mod.addAnonymousImport("upi-app.wasm", .{ .root_source_file = upi_guest_wasm.getEmittedBin() });
+    kernel_root_mod.addAnonymousImport("cellsh.wasm", .{ .root_source_file = cellsh_guest_wasm });
+    kernel_root_mod.addAnonymousImport("ufsi-app.wasm", .{ .root_source_file = ufsi_guest_wasm });
+    kernel_root_mod.addAnonymousImport("uci-app.wasm", .{ .root_source_file = uci_guest_wasm });
+    kernel_root_mod.addAnonymousImport("uti-app.wasm", .{ .root_source_file = uti_guest_wasm });
+    kernel_root_mod.addAnonymousImport("upi-app.wasm", .{ .root_source_file = upi_guest_wasm });
     kernel_root_mod.addAnonymousImport("rogue-app.wasm", .{ .root_source_file = rogue_guest_wasm.getEmittedBin() });
     kernel_root_mod.addAnonymousImport("file-server.wasm", .{ .root_source_file = file_server_wasm });
     kernel_root_mod.addAnonymousImport("fs-reader.wasm", .{ .root_source_file = fs_reader_wasm });
@@ -406,16 +322,17 @@ pub fn build(b: *std.Build) void {
     const test_options = b.addOptions();
     test_options.addOptionPath("server_exe_path", server_exe.getEmittedBin());
     test_options.addOptionPath("config_server_exe_path", config_server_exe.getEmittedBin());
-    test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm.getEmittedBin());
-    test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm.getEmittedBin());
-    test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm.getEmittedBin());
-    test_options.addOptionPath("http_server_wasm_path", http_server_wasm.getEmittedBin());
-    test_options.addOptionPath("upi_app_wasm_path", upi_guest_wasm.getEmittedBin());
-    test_options.addOptionPath("cellsh_wasm_path", cellsh_guest_wasm.getEmittedBin());
+    test_options.addOptionPath("ufsi_app_wasm_path", ufsi_guest_wasm);
+    test_options.addOptionPath("uci_app_wasm_path", uci_guest_wasm);
+    test_options.addOptionPath("uti_app_wasm_path", uti_guest_wasm);
+    test_options.addOptionPath("http_server_wasm_path", http_server_wasm);
+    test_options.addOptionPath("upi_app_wasm_path", upi_guest_wasm);
+    test_options.addOptionPath("cellsh_wasm_path", cellsh_guest_wasm);
     test_options.addOptionPath("deadlock_app_wasm_path", deadlock_guest_wasm.getEmittedBin());
     test_options.addOptionPath("rogue_app_wasm_path", rogue_guest_wasm.getEmittedBin());
     test_options.addOptionPath("file_server_wasm_path", file_server_wasm);
     test_options.addOptionPath("fs_reader_wasm_path", fs_reader_wasm);
+    test_options.addOptionPath("ts_manifest_path", b.path("guests/ts/manifest.toml"));
     test_options.addOptionPath("c_memfs_host_cmod_path", c_memfs_host_lib.getEmittedBin());
     test_options.addOptionPath("c_memfs_aarch64_cmod_path", c_memfs_aarch64_lib.getEmittedBin());
 

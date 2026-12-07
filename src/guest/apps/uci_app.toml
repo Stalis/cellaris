@@ -1,0 +1,9 @@
+id = "uci-app"
+description = "UCI v1 scoped configuration & isolation test guest"
+kind = "oneshot"
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "uci"
+  version = "v1"
+  capabilities = [ "uci:Read", "uci:Write", "uci:Delete", "uci:List" ]

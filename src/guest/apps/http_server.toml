@@ -1,0 +1,29 @@
+id = "http-server"
+description = "Sandboxed HTTP/1.1 web server with UTI goroutines (Zig)"
+kind = "daemon"
+
+[[depends.required]]
+port = "http"
+  [depends.required.protocol]
+  id = "uni"
+  version = "v1"
+  capabilities = [
+    "uni:RegisterPort",
+    "uni:TcpServe",
+    "uni:TcpRead",
+    "uni:TcpWrite"
+  ]
+
+[[depends.optional]]
+port = "static"
+  [depends.optional.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [ "ufsi:Read", "ufsi:Traverse" ]
+
+[[depends.optional]]
+port = "config"
+  [depends.optional.protocol]
+  id = "uci"
+  version = "v1"
+  capabilities = [ "uci:Read" ]

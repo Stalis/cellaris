@@ -52,7 +52,7 @@ curl -i http://127.0.0.1:8080/health
 ## 3. TypeScript / AssemblyScript HTTP/1.1 Server (`guests/ts/`)
 
 The exact same Cellaris HTTP server is also implemented in **AssemblyScript** (`guests/ts/assembly/http_server.ts` + `guests/ts/assembly/cellaris.ts`), proving language independence of the Cellaris Wasm ABI:
-- Compiles via **Bun** (`bun run --cwd guests/ts build`) to a **6.5 KiB** freestanding `.wasm` binary with **strictly `"cellaris"` imports only** (`--use abort=assembly/cellaris/cellarisAbort`, zero WASI, zero `env`).
+- Compiles via **Bun** (`bun run --cwd guests/ts build`) to a freestanding `.wasm` binary with **strictly `"cellaris"` imports only** (`--use abort=assembly/cellaris/cellarisAbort`, zero WASI, zero `env`) and embeds `guests/ts/manifest.toml` into Wasm Custom Section `"cellaris.manifest"` via `guests/ts/embed-manifest.mjs` (so `svc inspect /ts-http-server.wasm`, `svc register`, and `svc clone` work out of the box).
 - Uses a Go-style UTI channel (`gPoolCh`) as a bounded semaphore over 8 pre-allocated 16 KiB per-goroutine arenas so concurrent goroutines perform zero heap allocations and never race on the stub allocator.
 
 ```sh

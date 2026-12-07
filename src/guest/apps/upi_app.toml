@@ -1,0 +1,9 @@
+id = "upi-app"
+description = "UPI v1 Wasm-spawning-Wasm orchestrator test guest"
+kind = "oneshot"
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "upi"
+  version = "v1"
+  capabilities = [ "upi:Spawn", "upi:Read" ]

@@ -1,0 +1,9 @@
+id = "ufsi-app"
+description = "UFSI v1 async filesystem smoke-test guest"
+kind = "oneshot"
+
+[[depends.required]]
+  [depends.required.protocol]
+  id = "ufsi"
+  version = "v1"
+  capabilities = [ "ufsi:Read", "ufsi:Write", "ufsi:Traverse" ]
